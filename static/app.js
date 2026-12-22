@@ -74,6 +74,9 @@ function render(s) {
   } else if (s.feed_state === "lost") {
     ob.textContent = "Auto trading: OFF (ODIN feed lost)";
     ob.className = "btn feedlost";
+  } else if (s.feed_state === "frozen") {
+    ob.textContent = "Auto trading: OFF (ODIN price frozen)";
+    ob.className = "btn feedlost";
   } else if (s.feed_state === "back") {
     ob.textContent = "Auto trading: OFF - feed back, press to turn ON";
     ob.className = "btn feedback";

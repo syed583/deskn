@@ -238,6 +238,22 @@ class Desk:
         self._alert("ok", "ODIN feed is back. Auto trading is still OFF. "
                     "Press Auto trading to turn it ON again.")
 
+    def _freeze_watchdog(self, now: float) -> None:
+        """Any watched stock whose ODIN price has not moved for 5 s turns Auto trading OFF for all cards."""
+        if not self.orders_switch:
+            return
+        for p in self.pairs.values():
+            acct = self.accounts.get(p.account_id)
+            if not acct or not acct.connected or p.odin_symbol not in self.odin_quotes:
+                continue
+            if now - self.odin_moved.get(p.odin_symbol, now) > PRICE_FREEZE_SECONDS:
+                self.orders_switch = False
+                self.feed_state = "frozen"
+                self._alert("error", f"ODIN price for {p.odin_symbol} has not moved for "
+                            f"{PRICE_FREEZE_SECONDS:g} s. Auto trading turned OFF for all cards. "
+                            "Press Auto trading to turn it ON again.")
+                return
+
     def _feed_watchdog(self, now: float) -> None:
         if not self.orders_switch:
             return
@@ -488,6 +504,7 @@ class Desk:
         now = self.now()
         await self._refresh_quotes(now)
         self._feed_watchdog(now)
+        self._freeze_watchdog(now)
         jobs = [job for job in (self._evaluate(p, now) for p in list(self.pairs.values())) if job]
         # Several symbols can fire at once: all of them are traded.
         if wait_orders:
@@ -545,9 +562,6 @@ class Desk:
             return None
         if now - oq.ts > STALE_SECONDS or now - mq.ts > STALE_SECONDS:
             p.state, p.sig_on = "stale quote: no signal", False
-            return None
-        if now - self.odin_moved.get(p.odin_symbol, 0.0) > PRICE_FREEZE_SECONDS:
-            p.state, p.sig_on = "ODIN price not moving for 5 s: no trade", False
             return None
         sell = rules.sell_decision(oq.bid, oq.ask, mq.bid, mq.ask, p.spread_pct)
         buy = rules.buy_decision(oq.bid, oq.ask, mq.bid, mq.ask, p.spread_pct)
