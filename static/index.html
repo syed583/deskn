@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desk</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <div class="logo">D</div>
+    <div>
+      <div class="brand-name">Desk</div>
+      <div class="brand-sub">ODIN vs MT5 · NSE Futures · Real-time spread</div>
+    </div>
+  </div>
+  <div class="top-right">
+    <span id="modeBadge" class="badge">…</span>
+    <span id="clock" class="clock">--:--:--</span>
+    <button id="ordersBtn" class="btn">Orders: OFF</button>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="tab active" data-view="dashboard">Dashboard</button>
+  <button class="tab" data-view="logs">Logs</button>
+  <button class="tab" data-view="settings">Settings</button>
+</nav>
+
+<main>
+  <section id="view-dashboard" class="view">
+    <div class="brokers">
+      <div class="broker broker-a">
+        <div class="broker-tag">BROKER A</div>
+        <div class="broker-name">ODIN</div>
+        <div id="odinInfo" class="broker-info">…</div>
+        <div class="row">
+          <button id="odinConnect" class="btn btn-green">Connect</button>
+          <button id="odinDisconnect" class="btn btn-red">Disconnect</button>
+        </div>
+      </div>
+      <div class="broker broker-b">
+        <div class="broker-tag">BROKER B</div>
+        <div class="broker-name">MT API · MT5</div>
+        <div id="mtInfo" class="broker-info">…</div>
+        <div class="row">
+          <button id="manageBtn" class="btn btn-violet">Manage MT5 Accounts</button>
+        </div>
+      </div>
+    </div>
+    <div class="toolbar">
+      <input id="search" class="input" type="search" placeholder="Search watchlist…">
+      <button id="addStockBtn" class="btn btn-green-outline">+ Add Stock</button>
+    </div>
+    <div class="legend">
+      <span><i class="sw blue"></i>ODIN (blue)</span>
+      <span><i class="sw violet"></i>MT5 (violet)</span>
+      <span><i class="sw green"></i>MT5 above ODIN</span>
+      <span><i class="sw red"></i>MT5 below ODIN</span>
+      <span><i class="sw grey"></i>no data / stale</span>
+    </div>
+    <div id="cards" class="cards"></div>
+    <div id="empty" class="empty hidden">No stocks watched yet. Use “+ Add Stock”.</div>
+  </section>
+
+  <section id="view-logs" class="view hidden">
+    <div class="toolbar">
+      <select id="logLevel" class="input narrow">
+        <option value="">All levels</option>
+        <option>SIG</option><option>OK</option><option>WARN</option><option>ERR</option>
+      </select>
+      <button id="logClear" class="btn">Clear view</button>
+    </div>
+    <table class="table">
+      <thead><tr><th>Time</th><th>Level</th><th>Symbol</th><th>Message</th></tr></thead>
+      <tbody id="logBody"></tbody>
+    </table>
+  </section>
+
+  <section id="view-settings" class="view hidden">
+    <div class="panel">
+      <div class="set-row">
+        <div><div class="set-title">Polling interval (ms)</div>
+          <div class="set-help">How often quotes are refreshed and rules are checked. 250 to 5000.</div></div>
+        <div class="row"><input id="intervalInput" class="input narrow" type="number" min="250" max="5000" step="50">
+          <button id="intervalSave" class="btn">Save</button></div>
+      </div>
+      <div class="set-row">
+        <div><div class="set-title">Order sending</div>
+          <div id="ordersHelp" class="set-help"></div></div>
+        <label class="switch"><input id="ordersSwitch" type="checkbox"><span></span></label>
+      </div>
+      <div class="set-row col">
+        <div class="set-title">Connection info</div>
+        <div class="set-help">Read from the server's .env file. Values are never shown in full.</div>
+        <table class="table small"><tbody id="connBody"></tbody></table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="addModal" class="modal hidden">
+  <div class="dialog wide">
+    <div class="dialog-head"><span>Add Stock to Watchlist</span><button class="x" data-close>×</button></div>
+    <div class="dialog-body two">
+      <div>
+        <div id="odinCount" class="col-title">ODIN — pick first</div>
+        <input id="odinSearch" class="input" placeholder="Search ODIN symbol (e.g. MANAPPURAM)">
+        <label class="check"><input id="odinAll" type="checkbox"> <span id="odinAllLabel">Select all</span></label>
+        <div id="odinList" class="list"></div>
+      </div>
+      <div>
+        <div class="col-title violet">MT API</div>
+        <select id="mtAccount" class="input"></select>
+        <input id="mtSearch" class="input" placeholder="Search MT5 symbol (e.g. EURUSD)">
+        <label class="check"><input id="mtExpiry" type="checkbox" checked> <span id="mtExpiryLabel">Only expiry-month contracts</span></label>
+        <div id="mtList" class="list"></div>
+        <div id="mtHint" class="set-help"></div>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" data-close>Cancel</button>
+      <span id="addMsg" class="msg"></span>
+      <button id="addConfirm" class="btn btn-green">Add to Watchlist</button>
+    </div>
+  </div>
+</div>
+
+<div id="acctModal" class="modal hidden">
+  <div class="dialog">
+    <div class="dialog-head"><span>MT API — MT5 Connections</span><button class="x" data-close>×</button></div>
+    <div class="dialog-body">
+      <div id="acctList"></div>
+      <div class="col-title">ADD MT5 ACCOUNT</div>
+      <form id="acctForm" autocomplete="off">
+        <div class="grid2">
+          <input name="name" class="input" placeholder="Label (e.g. Broker A Live)" maxlength="60">
+          <input name="login" class="input" placeholder="MT5 login (account #)" inputmode="numeric" required>
+          <input name="password" class="input" type="password" placeholder="MT5 password" autocomplete="new-password" required>
+          <input name="server" class="input" placeholder='Server name (e.g. "Broker-Live") or host:port' required>
+        </div>
+        <label class="check"><input name="investor" type="checkbox"> Investor (read-only) password</label>
+        <label class="check"><input id="proxyOn" type="checkbox"> Connect through a proxy</label>
+        <div id="proxyBox" class="grid2 hidden">
+          <input class="input" value="SOCKS5" disabled title="Only SOCKS5 is offered">
+          <input name="proxy_host" class="input" placeholder="Proxy host (IP or DNS)" maxlength="255">
+          <input name="proxy_port" class="input" placeholder="Port" inputmode="numeric" maxlength="5">
+          <input name="proxy_user" class="input" placeholder="Proxy username (optional)" maxlength="120" autocomplete="off">
+          <input name="proxy_password" class="input" type="password" placeholder="Proxy password (optional)" maxlength="200" autocomplete="new-password">
+        </div>
+        <div class="set-help">The password goes to the Desk server on this PC only, for the connect call. It is not kept in the browser and is never sent back.</div>
+      </form>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" data-close>Close</button>
+      <span id="acctMsg" class="msg"></span>
+      <button id="acctAdd" class="btn btn-green">Add &amp; Connect</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

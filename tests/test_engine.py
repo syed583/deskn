@@ -1,0 +1,296 @@
+import asyncio
+import json
+
+from fastapi.testclient import TestClient
+
+from desk.app import create_app
+from desk.config import Settings, load_settings
+from desk.engine import Account, Desk, Quote
+from desk.mt_client import MTError
+from desk.odin_adapter import load_token_map, normalize_tick
+
+SECRET = "s3cret-Pass!"
+
+
+class FakeMT:
+    def __init__(self, fail=None):
+        self.orders, self.connects, self.fail = [], [], fail
+
+    async def connect_ex(self, user, password, server):
+        self.connects.append((user, server))
+        return "tok-secret-1"
+
+    async def account_summary(self, token):
+        return {"currency": "INR", "balance": 1.0, "equity": 1.0}
+
+    async def get_quote_many(self, token, symbols, timeout=None):
+        return []
+
+    async def order_send(self, token, symbol, side, volume, price=0, **kw):
+        self.orders.append((symbol, side, volume, price))
+        if self.fail:
+            raise MTError(self.fail, 10019)
+        return {"ticket": 100 + len(self.orders), "openPrice": price, "state": 4}
+
+    async def disconnect(self, token):
+        return "OK"
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+def live_desk(orders_enabled=True, fail=None, investor=False):
+    clock, mt = Clock(), FakeMT(fail)
+    desk = Desk(Settings(mode="live", orders_enabled=orders_enabled, mt_password=SECRET),
+                mt=mt, now=clock, state_file=None)
+    desk.accounts["a1"] = Account(id="a1", name="Acct 1", login="111", server="Srv",
+                                  investor=investor, token="tok-secret-1")
+    pair = desk.add_pairs(["MANAPPURAM"], "a1", "MANAPPURAMDEC")[0][0]
+    return desk, mt, clock, pair
+
+
+def feed(desk, clock, mt_bid=266.45):
+    """Quotes from the worked example: gap 1.00 vs threshold 0.53 -> SELL."""
+    desk.odin_quotes["MANAPPURAM"] = Quote(265.40, 265.45, 265.42, clock.t)
+    desk.mt_quotes[("a1", "MANAPPURAMDEC")] = Quote(mt_bid, mt_bid + 0.15, mt_bid, clock.t)
+
+
+def step(desk):
+    asyncio.run(desk.tick())
+
+
+def messages(desk, level=None):
+    return [e["message"] for e in desk.logs if level in (None, e["level"])]
+
+
+def test_orders_off_logs_signal_and_makes_no_mt_call():
+    desk, mt, clock, _ = live_desk()
+    feed(desk, clock)
+    step(desk)                                   # switch is OFF at start
+    assert mt.orders == []
+    sig = messages(desk, "SIG")
+    assert len(sig) == 1 and sig[0].startswith("SIGNAL (orders OFF) SELL")
+
+
+def test_env_gate_false_blocks_switch_and_orders():
+    desk, mt, clock, _ = live_desk(orders_enabled=False)
+    try:
+        desk.set_orders(True)
+        raise AssertionError("switch should be refused")
+    except Exception as exc:
+        assert "DESK_ORDERS_ENABLED" in str(exc)
+    feed(desk, clock)
+    step(desk)
+    assert mt.orders == [] and not desk.orders_effective()
+
+
+def test_orders_on_sends_sell_with_quantity_as_is():
+    desk, mt, clock, pair = live_desk()
+    desk.update_pair(pair.id, qty=310)
+    desk.set_orders(True)
+    feed(desk, clock)
+    step(desk)
+    assert mt.orders == [("MANAPPURAMDEC", "SELL", 310, 266.45)]
+    assert any("ticket 101" in m for m in messages(desk, "OK"))
+
+
+def test_no_signal_below_threshold():
+    desk, mt, clock, _ = live_desk()
+    desk.set_orders(True)
+    feed(desk, clock, mt_bid=265.80)
+    step(desk)
+    assert mt.orders == [] and messages(desk, "SIG") == []
+
+
+def test_cooldown_spaces_trades_per_stock():
+    desk, mt, clock, _ = live_desk()
+    desk.set_orders(True)
+    desk.set_cooldown("a1", 30)
+    for offset, expected in ((0, 1), (10, 1), (29, 1), (31, 2)):
+        clock.t = 1_000_000.0 + offset
+        feed(desk, clock)
+        step(desk)
+        assert len(mt.orders) == expected, offset
+
+
+def test_minutes_lock_blocks_sell_after_buy_fill():
+    desk, mt, clock, pair = live_desk()
+    desk.set_orders(True)
+    desk.set_cooldown("a1", 0)
+    desk.locks.start(pair.odin_symbol, "a1", pair.minutes, clock.t)   # confirmed BUY fill
+    feed(desk, clock)
+    step(desk)
+    assert mt.orders == [] and "minutes lock" in pair.state
+    clock.t += pair.minutes * 60 + 1
+    feed(desk, clock)
+    step(desk)
+    assert len(mt.orders) == 1
+
+
+def test_buy_fill_starts_lock_only_when_confirmed():
+    desk, mt, clock, pair = live_desk()
+    q = Quote(100.0, 100.1, 100.0, clock.t)
+    asyncio.run(desk._send(pair, desk.accounts["a1"], "BUY", q))
+    assert desk.locks.sell_blocked(pair.odin_symbol, "a1", clock.t) > 0
+
+    desk2, mt2, clock2, pair2 = live_desk(fail="Not enough money")
+    asyncio.run(desk2._send(pair2, desk2.accounts["a1"], "BUY", q))
+    assert desk2.locks.sell_blocked(pair2.odin_symbol, "a1", clock2.t) == 0
+    assert any("Not enough money" in m for m in messages(desk2, "ERR"))
+
+
+def test_mt_error_is_logged():
+    desk, mt, clock, pair = live_desk(fail="Not enough money")
+    desk.set_orders(True)
+    feed(desk, clock)
+    step(desk)
+    err = messages(desk, "ERR")
+    assert len(err) == 1 and "Not enough money" in err[0] and "10019" in err[0]
+    assert not pair.busy
+
+
+def test_investor_account_never_sends():
+    desk, mt, clock, _ = live_desk(investor=True)
+    desk.set_orders(True)
+    feed(desk, clock)
+    step(desk)
+    assert mt.orders == [] and any("investor" in m for m in messages(desk, "WARN"))
+
+
+def test_stale_quote_gives_no_signal():
+    desk, mt, clock, pair = live_desk()
+    desk.set_orders(True)
+    feed(desk, clock)
+    clock.t += 10
+    step(desk)
+    assert mt.orders == [] and "stale" in pair.state
+
+
+def test_several_symbols_fire_together():
+    desk, mt, clock, _ = live_desk()
+    desk.add_pairs(["ABB"], "a1", "ABBDEC")
+    desk.set_orders(True)
+    feed(desk, clock)
+    desk.odin_quotes["ABB"] = Quote(7486.5, 7490.0, 7488.0, clock.t)
+    desk.mt_quotes[("a1", "ABBDEC")] = Quote(7520.0, 7525.0, 7520.0, clock.t)
+    step(desk)
+    assert sorted(o[0] for o in mt.orders) == ["ABBDEC", "MANAPPURAMDEC"]
+
+
+def test_no_secret_in_snapshot_logs_or_api():
+    desk, mt, clock, _ = live_desk()
+    asyncio.run(desk.add_account("New", "222", SECRET, "Srv2", False))
+    feed(desk, clock)
+    step(desk)
+    blob = json.dumps(desk.snapshot()) + json.dumps(list(desk.logs)) + repr(desk.accounts)
+    assert SECRET not in blob and "tok-secret-1" not in blob
+    assert SECRET not in json.dumps(desk.settings.connection_info()) + repr(desk.settings)
+
+
+def test_demo_app_serves_state_and_hides_password():
+    desk = Desk(Settings(mode="demo"), state_file=None)
+    with TestClient(create_app(desk), base_url="http://127.0.0.1:8765") as client:
+        r = client.post("/api/accounts", json={"name": "X", "login": "555", "password": SECRET,
+                                               "server": "Srv", "investor": True})
+        assert r.status_code == 200 and SECRET not in r.text and "password" not in r.text
+        assert client.post("/api/watch", json={"odin_symbols": ["ABB"], "account_id": "demo-1",
+                                               "mt_symbol": "ABBDEC"}).json()["added"] == 1
+        bad = client.post("/api/accounts", json={"login": 5, "password": [SECRET]})
+        assert bad.status_code == 422 and SECRET not in bad.text
+        asyncio.run(desk.tick())
+        state = client.get("/api/state").json()
+        card = state["pairs"][0]
+        assert state["mode"] == "demo" and not state["orders_on"]
+        assert card["odin"]["bid"] > 0 and card["mt"]["ask"] > 0
+        assert card["bid_diff"] == round(card["mt"]["bid"] - card["odin"]["bid"], 2)
+        assert SECRET not in client.get("/api/accounts").text + client.get("/api/settings").text
+        assert client.get("/api/state", headers={"host": "evil.example"}).status_code == 403
+        assert client.post("/api/orders", json={"enabled": True},
+                           headers={"origin": "https://evil.example"}).status_code == 403
+
+
+def test_settings_default_orders_off_and_demo(tmp_path):
+    s = load_settings(tmp_path / "missing.env", environ={})
+    assert s.mode == "demo" and s.orders_enabled is False
+    env = tmp_path / ".env"
+    env.write_text("DESK_MODE=live\nDESK_ORDERS_ENABLED=true\nMT_PASSWORD=" + SECRET + "\n")
+    s = load_settings(env, environ={})
+    assert s.mode == "live" and s.orders_enabled and s.connection_info()["MT_PASSWORD"] == "set"
+
+
+def test_normalize_tick_and_token_map(tmp_path):
+    t = normalize_tick({"Symbol": "abb", "BP": "7486.5", "SP": 7505, "LTP": 7501, "ts": 1.7e12})
+    assert t == {"source": "odin", "symbol": "ABB", "exch": "", "bid": 7486.5, "ask": 7505.0,
+                 "ltp": 7501.0, "ts": 1.7e9}
+    # The real OdinServer tick (format read from the server script).
+    real = {"symbol": "ABB", "source": "NSE-FO", "token": 58879, "close": 7500.0, "open": 7490.0,
+            "high": 7510.0, "low": 7480.0, "ltp": 7501.0, "atp": 7495.5, "bid": 7486.5, "ask": 7505.0}
+    t = normalize_tick(real, {}, {"ABB": "58879"})
+    assert (t["symbol"], t["exch"], t["bid"], t["ask"], t["ltp"]) == ("ABB", "NSE-FO", 7486.5, 7505.0, 7501.0)
+    assert normalize_tick({**real, "source": "NSE-EQ"}, {}, {"ABB": "58879"}) is None   # cash tick ignored
+    assert normalize_tick({**real, "bid": None}) is None
+    assert normalize_tick({"token": 42, "bid": 1, "ask": 2}, {"42": "TCS"})["symbol"] == "TCS"
+    assert normalize_tick({"symbol": "X", "bid": 0, "ask": 2}) is None
+    (tmp_path / "config.json").write_text(json.dumps({
+        "password": SECRET,
+        "watch": {"_comment": "text", "ABB": {"nse_eq_token": 1, "nse_fo_token": 55, "mcx_token": -1},
+                  "GOLD": {"nse_eq_token": -1, "nse_fo_token": -1, "mcx_token": 99},
+                  "CASHONLY": {"nse_eq_token": 7, "nse_fo_token": -1, "mcx_token": -1}}}))
+    assert load_token_map(tmp_path) == {"ABB": "55", "GOLD": "99"}
+
+
+def test_expiry_matching_is_exact():
+    from desk.matching import match_all, match_mt_symbol
+    names = ["ABBDEC", "ABB", "ABBJAN", "APOLLOHOSPDEC", "BNTY29DC64100P"]
+    assert match_mt_symbol("abb", names, "DEC") == "ABBDEC"
+    assert match_mt_symbol("APOLLOHOSP", names, "DEC") == "APOLLOHOSPDEC"
+    assert match_mt_symbol("BNTY", names, "DEC") is None          # options are not the future
+    matched, missing = match_all(["ABB", "TCS"], names, "DEC")
+    assert matched == {"ABB": "ABBDEC"} and missing == ["TCS"]
+
+
+def test_add_pairs_auto_matches_and_reports_missing():
+    desk, mt, clock, _ = live_desk()
+    desk.accounts["a1"].symbols = ["ABBDEC", "TCSDEC"]
+    added, missing = desk.add_pairs(["abb", "tcs", "infy"], "a1", "")
+    assert sorted((p.odin_symbol, p.mt_symbol) for p in added) == [("ABB", "ABBDEC"), ("TCS", "TCSDEC")]
+    assert missing == ["INFY"]
+
+
+def test_single_symbol_uses_picked_mt_symbol():
+    desk, mt, clock, _ = live_desk()
+    added, missing = desk.add_pairs(["SBIN"], "a1", "SBINJAN")
+    assert added[0].mt_symbol == "SBINJAN" and missing == []
+
+
+def test_no_match_at_all_is_an_error():
+    desk, mt, clock, _ = live_desk()
+    desk.accounts["a1"].symbols = ["XYZDEC"]
+    try:
+        desk.add_pairs(["ABB", "TCS"], "a1", "")
+        raise AssertionError("expected DeskError")
+    except Exception as exc:
+        assert "No DEC MT5 symbol" in str(exc)
+
+
+def test_proxy_password_is_used_but_never_kept(monkeypatch):
+    seen = {}
+
+    class ProxyMT(FakeMT):
+        async def connect_ex_proxy(self, user, password, server, host, port, puser="", ppass=""):
+            seen.update(host=host, port=port, puser=puser, ppass=ppass)
+            return "tok-secret-2"
+
+    desk = Desk(Settings(mode="live"), mt=ProxyMT(), now=Clock(), state_file=None)
+    acct = asyncio.run(desk.add_account("P", "70488", SECRET, "Srv", False,
+                                        proxy={"host": "10.0.0.5", "port": 1080,
+                                               "user": "pu", "password": "pp-secret"}))
+    assert seen == {"host": "10.0.0.5", "port": 1080, "puser": "pu", "ppass": "pp-secret"}
+    blob = json.dumps(acct.public()) + repr(acct) + json.dumps(desk.snapshot()) + json.dumps(list(desk.logs))
+    assert "pp-secret" not in blob and SECRET not in blob
+    assert acct.public()["proxy"] == {"host": "10.0.0.5", "port": 1080, "user": "pu"}

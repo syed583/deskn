@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+*.log
+logs/
+data/
+config.json
+odin_credentials.json
+instruments.json
+.venv/
+__pycache__/
+.pytest_cache/

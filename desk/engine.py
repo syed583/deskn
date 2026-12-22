@@ -1,0 +1,564 @@
+"""Desk engine: watchlist, accounts, quotes, rule evaluation, order flow, log."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from . import rules
+from .config import ROOT, Settings
+from .mt_client import MTClient, MTError, fill_confirmed
+from .matching import match_all
+from .odin_adapter import OdinTcpAdapter, load_token_map
+from .simulator import DEMO_SYMBOLS, Simulator, demo_mt_symbols
+
+log = logging.getLogger("desk")
+STALE_SECONDS = 5.0
+STATE_FILE = ROOT / "data" / "desk_state.json"
+
+
+@dataclass
+class Quote:
+    bid: float
+    ask: float
+    ltp: float
+    ts: float
+
+
+@dataclass
+class Account:
+    id: str
+    name: str
+    login: str
+    server: str
+    investor: bool = False
+    cooldown_s: int = 30
+    connected: bool = True
+    currency: str = ""
+    proxy: dict | None = None                      # {host, port, user}; no proxy password
+    token: str = field(default="", repr=False)     # session token; server-side only
+    symbols: list[str] | None = field(default=None, repr=False)
+
+    def public(self) -> dict:
+        """What the browser may see. No token, no password (never stored)."""
+        return {"id": self.id, "name": self.name, "login": self.login,
+                "server": self.server, "investor": self.investor,
+                "cooldown_s": self.cooldown_s, "connected": self.connected,
+                "currency": self.currency,
+                "proxy": ({"host": self.proxy["host"], "port": self.proxy["port"],
+                           "user": self.proxy.get("user", "")} if self.proxy else None)}
+
+
+@dataclass
+class Pair:
+    id: str
+    odin_symbol: str
+    account_id: str
+    mt_symbol: str
+    spread_pct: float = 0.2
+    qty: float = 1
+    minutes: float = 20
+    gap: float | None = None
+    threshold: float | None = None
+    state: str = "waiting for quotes"
+    last_action: str = ""
+    busy: bool = False
+    sig_on: bool = False
+
+    def saved(self) -> dict:
+        return {k: getattr(self, k) for k in
+                ("id", "odin_symbol", "account_id", "mt_symbol", "spread_pct", "qty", "minutes")}
+
+
+class DeskError(Exception):
+    pass
+
+
+class Desk:
+    def __init__(self, settings: Settings, mt: MTClient | None = None,
+                 now: Callable[[], float] = time.time, sim: Simulator | None = None,
+                 state_file: Path | None = STATE_FILE):
+        self.settings = settings
+        self.mode = settings.mode
+        self.mt = mt
+        self.now = now
+        self.sim = sim or Simulator()
+        self.state_file = state_file
+        self.interval_ms = 1000
+        self.orders_switch = False                 # always OFF at start
+        self.accounts: dict[str, Account] = {}
+        self.pairs: dict[str, Pair] = {}
+        self.odin_quotes: dict[str, Quote] = {}
+        self.mt_quotes: dict[tuple[str, str], Quote] = {}
+        self.locks = rules.LockBook()
+        self.cooldowns = rules.CooldownBook()
+        self.logs: deque[dict] = deque(maxlen=2000)
+        self._log_id = 0
+        self._warned: dict[str, float] = {}
+        self._tasks: set[asyncio.Task] = set()
+        self._demo_ticket = 1000
+        self.odin_connected = False
+        self.odin_note = ""
+        self.token_map: dict[str, str] = {}
+        self.adapter: OdinTcpAdapter | None = None
+        self._saved_cooldowns: dict[str, int] = {}
+        if self.mode == "demo":
+            self.odin_connected = True
+            for i, (name, server) in enumerate(
+                    (("Demo Lots", "DemoBroker-Live"), ("Demo Shares", "DemoBroker-Trade")), 1):
+                self.accounts[f"demo-{i}"] = Account(
+                    id=f"demo-{i}", name=name, login=f"90000{i}", server=server,
+                    currency="INR", symbols=demo_mt_symbols())
+        elif settings.odin_data_dir:
+            self.token_map = load_token_map(settings.odin_data_dir)
+        self._load_state()
+
+    # ---- log -----------------------------------------------------------
+    def add_log(self, level: str, symbol: str, message: str) -> None:
+        self._log_id += 1
+        self.logs.append({"id": self._log_id, "ts": self.now(), "level": level,
+                          "symbol": symbol, "message": message})
+        log.info("%s %s %s", level, symbol or "-", message)
+
+    def _warn_once(self, key: str, symbol: str, message: str, every: float = 30.0) -> None:
+        now = self.now()
+        if now - self._warned.get(key, -1e9) >= every:
+            self._warned[key] = now
+            self.add_log("WARN", symbol, message)
+
+    def logs_after(self, after: int = 0) -> list[dict]:
+        return [e for e in self.logs if e["id"] > after]
+
+    # ---- persistence (no secrets) -----------------------------------------
+    def _load_state(self) -> None:
+        if not self.state_file or not self.state_file.is_file():
+            return
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8")).get(self.mode, {})
+        except (OSError, ValueError, AttributeError):
+            return
+        self.interval_ms = int(min(5000, max(250, data.get("interval_ms", 1000))))
+        self._saved_cooldowns = {k: int(v) for k, v in data.get("cooldowns", {}).items()}
+        for acct in self.accounts.values():
+            acct.cooldown_s = self._saved_cooldowns.get(acct.id, acct.cooldown_s)
+        for row in data.get("pairs", []):
+            try:
+                self.pairs[row["id"]] = Pair(**row)
+            except (TypeError, KeyError):
+                continue
+
+    def save_state(self) -> None:
+        if not self.state_file:
+            return
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            self._saved_cooldowns.update({a.id: a.cooldown_s for a in self.accounts.values()})
+            data[self.mode] = {"interval_ms": self.interval_ms,
+                               "cooldowns": self._saved_cooldowns,
+                               "pairs": [p.saved() for p in self.pairs.values()]}
+            self.state_file.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+
+    # ---- orders switch -------------------------------------------------
+    def orders_effective(self) -> bool:
+        if self.mode == "demo":
+            return self.orders_switch
+        return self.settings.orders_enabled and self.orders_switch
+
+    def set_orders(self, enabled: bool) -> None:
+        if enabled and self.mode == "live" and not self.settings.orders_enabled:
+            raise DeskError("DESK_ORDERS_ENABLED is false in .env. Set it to true and "
+                            "restart Desk before turning orders on.")
+        self.orders_switch = bool(enabled)
+        note = "ON" if self.orders_switch else "OFF"
+        if self.mode == "demo" and self.orders_switch:
+            note += " (demo: fills are simulated, nothing is sent to MT)"
+        self.add_log("WARN" if self.orders_switch else "OK", "", f"Order sending switched {note}")
+
+    def set_interval(self, ms: int) -> None:
+        self.interval_ms = int(min(5000, max(250, ms)))
+        self.save_state()
+
+    # ---- accounts ------------------------------------------------------
+    async def add_account(self, name: str, login: str, password: str, server: str,
+                          investor: bool, account_id: str | None = None,
+                          proxy: dict | None = None) -> Account:
+        """proxy = {host, port, user, password} (SOCKS5) or None. The proxy
+        password is used for the connect call only and is not stored."""
+        login, server = str(login).strip(), server.strip()
+        if not login.isdigit() or not server or not password:
+            raise DeskError("Login (numbers only), password and server are required.")
+        if proxy:
+            if not proxy.get("host") or not str(proxy.get("port", "")).isdigit():
+                raise DeskError("Proxy needs a host and a port number.")
+            if not 1 <= int(proxy["port"]) <= 65535:
+                raise DeskError("Proxy port must be 1-65535.")
+        acct_id = account_id or f"mt-{login}"
+        if acct_id in self.accounts:
+            raise DeskError("This account is already connected.")
+        acct = Account(id=acct_id, name=name.strip() or f"MT5 {login}", login=login,
+                       server=server, investor=bool(investor),
+                       cooldown_s=self._saved_cooldowns.get(acct_id, 30),
+                       proxy=({"host": proxy["host"].strip(), "port": int(proxy["port"]),
+                               "user": (proxy.get("user") or "").strip()} if proxy else None))
+        if self.mode == "demo":
+            acct.currency, acct.symbols = "INR", demo_mt_symbols()
+        else:
+            try:
+                if proxy:
+                    acct.token = await self.mt.connect_ex_proxy(
+                        login, password, server, proxy["host"].strip(), int(proxy["port"]),
+                        (proxy.get("user") or "").strip(), proxy.get("password") or "")
+                elif ":" in server:
+                    host, port = server.rsplit(":", 1)
+                    acct.token = await self.mt.connect(login, password, host, int(port))
+                else:
+                    acct.token = await self.mt.connect_ex(login, password, server)
+                summary = await self.mt.account_summary(acct.token)
+                acct.currency = str(summary.get("currency") or "")
+            except (MTError, ValueError) as exc:
+                self.add_log("ERR", "", f"MT connect failed for {acct.name}: {exc}")
+                raise DeskError(f"MT connect failed: {exc}") from None
+        self.accounts[acct_id] = acct
+        self.add_log("OK", "", f"MT5 account connected: {acct.name}"
+                               f"{' (investor, read-only)' if acct.investor else ''}"
+                               f"{' via SOCKS5 proxy ' + acct.proxy['host'] if acct.proxy else ''}")
+        return acct
+
+    async def remove_account(self, account_id: str) -> None:
+        acct = self.accounts.pop(account_id, None)
+        if not acct:
+            raise DeskError("Unknown account.")
+        if self.mode == "live" and acct.token:
+            try:
+                await self.mt.disconnect(acct.token)
+            except MTError:
+                pass
+        for key in [k for k in self.mt_quotes if k[0] == account_id]:
+            del self.mt_quotes[key]
+        self.add_log("OK", "", f"MT5 account disconnected: {acct.name}")
+
+    def set_cooldown(self, account_id: str, seconds: int) -> None:
+        if seconds not in rules.COOLDOWN_CHOICES:
+            raise DeskError("Cool-down must be one of 0, 10, 20, 30, 40, 60 seconds.")
+        acct = self.accounts.get(account_id)
+        if not acct:
+            raise DeskError("Unknown account.")
+        acct.cooldown_s = seconds
+        self.save_state()
+
+    async def account_symbols(self, account_id: str) -> list[str]:
+        acct = self.accounts.get(account_id)
+        if not acct:
+            raise DeskError("Unknown account.")
+        if acct.symbols is None:
+            try:
+                acct.symbols = await self.mt.symbol_list(acct.token)
+            except MTError as exc:
+                raise DeskError(f"Could not read the symbol list: {exc}") from None
+        return acct.symbols
+
+    def odin_symbols(self) -> list[str]:
+        if self.mode == "demo":
+            return sorted(DEMO_SYMBOLS)
+        return sorted(set(self.token_map) | set(self.odin_quotes))
+
+    # ---- watchlist -----------------------------------------------------
+    def add_pairs(self, odin_symbols: list[str], account_id: str,
+                  mt_symbol: str = "") -> tuple[list[Pair], list[str]]:
+        """Add one card per ODIN symbol.
+
+        With one ODIN symbol and an MT5 symbol picked, that pair is used.
+        Otherwise each ODIN symbol is matched to its expiry-month MT5 symbol
+        (ABB -> ABBDEC). Returns (added cards, ODIN symbols with no match)."""
+        acct = self.accounts.get(account_id)
+        if not acct:
+            raise DeskError("Pick a connected MT5 account.")
+        odin = []
+        for s in odin_symbols:
+            s = s.strip().upper()
+            if s and s not in odin:
+                odin.append(s)
+        if not odin:
+            raise DeskError("Pick at least one ODIN symbol.")
+        mt_symbol = (mt_symbol or "").strip()
+        if len(odin) == 1 and mt_symbol:
+            pairs_to_add = {odin[0]: mt_symbol}
+            missing: list[str] = []
+        else:
+            names = acct.symbols or []
+            pairs_to_add, missing = match_all(odin, names, self.settings.expiry)
+            if not pairs_to_add:
+                raise DeskError(f"No {self.settings.expiry} MT5 symbol found for these ODIN "
+                                f"symbols on {acct.name}. Pick an MT5 symbol by hand.")
+        added = []
+        for sym, mt in pairs_to_add.items():
+            if any(p.odin_symbol == sym and p.account_id == account_id
+                   and p.mt_symbol == mt for p in self.pairs.values()):
+                continue
+            pair = Pair(id=uuid.uuid4().hex[:10], odin_symbol=sym,
+                        account_id=account_id, mt_symbol=mt)
+            self.pairs[pair.id] = pair
+            added.append(pair)
+        if added:
+            self.add_log("OK", "", f"Watching {len(added)} pair(s) on {acct.name}")
+        for sym in missing:
+            self.add_log("WARN", sym, f"No {self.settings.expiry} MT5 symbol on {acct.name}: not added")
+        self.save_state()
+        self._resubscribe()
+        return added, missing
+
+    def update_pair(self, pair_id: str, spread_pct: float | None = None,
+                    qty: float | None = None, minutes: float | None = None) -> Pair:
+        pair = self.pairs.get(pair_id)
+        if not pair:
+            raise DeskError("Unknown watch card.")
+        if spread_pct is not None:
+            if not 0 < spread_pct <= 100:
+                raise DeskError("Spread % must be above 0 and at most 100.")
+            pair.spread_pct = spread_pct
+        if qty is not None:
+            if qty <= 0:
+                raise DeskError("Quantity must be above 0.")
+            pair.qty = qty
+        if minutes is not None:
+            if not 0 <= minutes <= 1440:
+                raise DeskError("Minutes lock must be between 0 and 1440.")
+            pair.minutes = minutes
+        self.save_state()
+        return pair
+
+    def remove_pair(self, pair_id: str) -> None:
+        if not self.pairs.pop(pair_id, None):
+            raise DeskError("Unknown watch card.")
+        self.save_state()
+        self._resubscribe()
+
+    # ---- ODIN ----------------------------------------------------------
+    def on_odin_tick(self, tick: dict) -> None:
+        self.odin_quotes[tick["symbol"]] = Quote(tick["bid"], tick["ask"],
+                                                 tick.get("ltp") or 0.0, self.now())
+
+    def _odin_status(self, ok: bool, note: str) -> None:
+        if ok != self.odin_connected:
+            self.add_log("OK" if ok else "WARN", "", f"ODIN: {note}")
+        self.odin_connected, self.odin_note = ok, note
+
+    def _resubscribe(self) -> None:
+        if self.adapter and self.mode == "live":
+            symbols = [p.odin_symbol for p in self.pairs.values()]
+            self._spawn(self.adapter.subscribe(symbols))
+
+    async def odin_connect(self) -> None:
+        if self.mode == "demo":
+            self.odin_connected = True
+            self.add_log("OK", "", "ODIN (demo feed) connected")
+            return
+        if not self.adapter:
+            self.adapter = OdinTcpAdapter(self.settings.odin_host, self.settings.odin_tcp_port,
+                                          self.token_map, self.on_odin_tick, self._odin_status)
+        self.adapter.start([p.odin_symbol for p in self.pairs.values()])
+
+    async def odin_disconnect(self) -> None:
+        if self.mode == "demo":
+            self.odin_connected = False
+            self.add_log("WARN", "", "ODIN (demo feed) disconnected")
+            return
+        if self.adapter:
+            await self.adapter.stop()
+        self.odin_connected = False
+
+    # ---- loop ----------------------------------------------------------
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await self.tick(wait_orders=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:              # keep the desk alive
+                self._warn_once("loop", "", f"engine error: {type(exc).__name__}: {exc}")
+            await asyncio.sleep(self.interval_ms / 1000)
+
+    async def tick(self, wait_orders: bool = True) -> None:
+        now = self.now()
+        await self._refresh_quotes(now)
+        jobs = [job for job in (self._evaluate(p, now) for p in list(self.pairs.values())) if job]
+        # Several symbols can fire at once: all of them are traded.
+        if wait_orders:
+            if jobs:
+                await asyncio.gather(*jobs)
+        else:
+            for job in jobs:
+                self._spawn(job)
+
+    async def _refresh_quotes(self, now: float) -> None:
+        if self.mode == "demo":
+            if self.odin_connected:
+                for sym in {p.odin_symbol for p in self.pairs.values()}:
+                    b, a, l = self.sim.odin_quote(sym)
+                    self.odin_quotes[sym] = Quote(b, a, l, now)
+            for p in self.pairs.values():
+                acct = self.accounts.get(p.account_id)
+                if acct and acct.connected:
+                    b, a, l = self.sim.mt_quote(p.account_id, p.mt_symbol)
+                    self.mt_quotes[(p.account_id, p.mt_symbol)] = Quote(b, a, l, now)
+            return
+        wanted: dict[str, set[str]] = {}
+        for p in self.pairs.values():
+            acct = self.accounts.get(p.account_id)
+            if acct and acct.connected and acct.token:
+                wanted.setdefault(p.account_id, set()).add(p.mt_symbol)
+        if wanted:
+            await asyncio.gather(*(self._poll_account(self.accounts[a], sorted(s))
+                                   for a, s in wanted.items()))
+
+    async def _poll_account(self, acct: Account, symbols: list[str]) -> None:
+        try:
+            quotes = await self.mt.get_quote_many(acct.token, symbols, timeout=4.0)
+        except MTError as exc:
+            self._warn_once(f"q-{acct.id}", "", f"MT quotes failed for {acct.name}: {exc}")
+            return
+        now = self.now()
+        for q in quotes:
+            try:
+                self.mt_quotes[(acct.id, str(q["symbol"]))] = Quote(
+                    float(q["bid"]), float(q["ask"]), float(q.get("last") or 0), now)
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    def _evaluate(self, p: Pair, now: float):
+        """Apply the rules to one card. Returns an order coroutine, or None."""
+        acct = self.accounts.get(p.account_id)
+        oq = self.odin_quotes.get(p.odin_symbol)
+        mq = self.mt_quotes.get((p.account_id, p.mt_symbol))
+        if not acct or not acct.connected:
+            p.state, p.sig_on = "MT5 account not connected", False
+            return None
+        if not oq or not mq:
+            p.state, p.sig_on = "waiting for quotes", False
+            return None
+        if now - oq.ts > STALE_SECONDS or now - mq.ts > STALE_SECONDS:
+            p.state, p.sig_on = "stale quote: no signal", False
+            return None
+        sell = rules.sell_decision(oq.bid, oq.ask, mq.bid, mq.ask, p.spread_pct)
+        buy = rules.buy_decision(oq.bid, oq.ask, mq.bid, mq.ask, p.spread_pct)
+        p.gap, p.threshold = sell.gap, sell.threshold
+        decision = buy if buy.fire else sell
+        if not decision.fire:
+            p.state, p.sig_on = sell.reason or "watching", False
+            return None
+        side = decision.side
+        blocked = 0.0 if side == "BUY" else self.locks.sell_blocked(p.odin_symbol, acct.id, now)
+        if blocked > 0:
+            p.state = f"SELL signal held: minutes lock, {int(blocked // 60) + 1} min left"
+            return None
+        wait = self.cooldowns.remaining(acct.id, p.odin_symbol, acct.cooldown_s, now)
+        if wait > 0:
+            p.state = f"{side} signal: cool-down {int(wait) + 1}s"
+            return None
+        if p.busy:
+            p.state = f"{side} order in flight"
+            return None
+        detail = f"gap {decision.gap:.2f} >= threshold {decision.threshold:.2f}"
+        first = not p.sig_on
+        p.sig_on = True
+        p.state = f"{side} signal"
+        if not self.orders_effective():
+            if first or acct.cooldown_s > 0:
+                self.cooldowns.mark(acct.id, p.odin_symbol, now)
+                p.last_action = f"SIGNAL (orders OFF) {side}"
+                self.add_log("SIG", p.odin_symbol,
+                             f"SIGNAL (orders OFF) {side} {p.mt_symbol} on {acct.name}: {detail}")
+            return None
+        self.cooldowns.mark(acct.id, p.odin_symbol, now)
+        if acct.investor:
+            p.last_action = f"{side} not sent (investor account)"
+            self.add_log("WARN", p.odin_symbol,
+                         f"{side} signal on {acct.name}: investor (read-only) account, "
+                         f"order not sent. {detail}")
+            return None
+        self.add_log("SIG", p.odin_symbol, f"SIGNAL {side} {p.mt_symbol} on {acct.name}: {detail}")
+        p.busy = True
+        return self._send(p, acct, side, mq)
+
+    async def _send(self, p: Pair, acct: Account, side: str, mq: Quote) -> None:
+        price = mq.ask if side == "BUY" else mq.bid
+        try:
+            if self.mode == "demo":
+                self._demo_ticket += 1
+                order = {"ticket": self._demo_ticket, "openPrice": price, "state": 4}
+                tag = "DEMO fill (simulated)"
+            else:
+                # Quantity goes as-is: lot-based account -> lots, quantity-based -> shares.
+                order = await self.mt.order_send(acct.token, p.mt_symbol, side,
+                                                 volume=p.qty, price=price)
+                tag = "order accepted"
+            filled = fill_confirmed(order)
+            fill_price = order.get("openPrice") or price
+            p.last_action = f"{side} {p.qty:g} @ {fill_price}"
+            self.add_log("OK" if filled else "WARN", p.odin_symbol,
+                         f"{side} {p.qty:g} {p.mt_symbol} on {acct.name}: {tag}, "
+                         f"ticket {order.get('ticket')}, price {fill_price}, "
+                         f"state {order.get('state')}")
+            if side == "BUY" and filled:
+                # The lock starts only on a confirmed fill in this account.
+                self.locks.start(p.odin_symbol, acct.id, p.minutes, self.now())
+        except MTError as exc:
+            p.last_action = f"{side} failed"
+            self.add_log("ERR", p.odin_symbol,
+                         f"{side} {p.qty:g} {p.mt_symbol} on {acct.name} failed: {exc}")
+        finally:
+            p.busy = False
+
+    # ---- snapshot for the UI -------------------------------------------
+    def snapshot(self) -> dict:
+        now = self.now()
+
+        def q(quote: Quote | None) -> dict | None:
+            if not quote:
+                return None
+            return {"bid": quote.bid, "ask": quote.ask, "ltp": quote.ltp,
+                    "live": now - quote.ts <= STALE_SECONDS}
+
+        cards = []
+        for p in self.pairs.values():
+            acct = self.accounts.get(p.account_id)
+            oq = self.odin_quotes.get(p.odin_symbol)
+            mq = self.mt_quotes.get((p.account_id, p.mt_symbol))
+            cards.append({
+                "id": p.id, "odin_symbol": p.odin_symbol, "mt_symbol": p.mt_symbol,
+                "account_id": p.account_id, "account_name": acct.name if acct else "(disconnected)",
+                "odin": q(oq), "mt": q(mq),
+                # Both diffs in the same direction: MT minus ODIN.
+                "bid_diff": round(mq.bid - oq.bid, 2) if oq and mq else None,
+                "ask_diff": round(mq.ask - oq.ask, 2) if oq and mq else None,
+                "spread_pct": p.spread_pct, "qty": p.qty, "minutes": p.minutes,
+                "gap": None if p.gap is None else round(p.gap, 2),
+                "threshold": None if p.threshold is None else round(p.threshold, 2),
+                "state": p.state, "last_action": p.last_action,
+            })
+        return {
+            "mode": self.mode, "time": now, "interval_ms": self.interval_ms,
+            "orders_on": self.orders_effective(),
+            "orders_allowed": self.mode == "demo" or self.settings.orders_enabled,
+            "odin": {"connected": self.odin_connected, "note": self.odin_note,
+                     "symbols": len(self.odin_symbols())},
+            "accounts": [a.public() for a in self.accounts.values()],
+            "pairs": cards, "log_id": self._log_id,
+        }

@@ -1,0 +1,355 @@
+"use strict";
+// Desk frontend. No secrets are kept here: the MT5 password is posted once to
+// the local server and the field is cleared straight away.
+const $ = (id) => document.getElementById(id);
+const h = (tag, props = {}, ...kids) => {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "text") el.textContent = v;
+    else el.setAttribute(k, v);
+  }
+  for (const kid of kids) el.append(kid);
+  return el;
+};
+const api = async (method, url, body) => {
+  const res = await fetch(url, {
+    method, headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const d = data.detail;
+    throw new Error(typeof d === "string" ? d : "Request failed. Check the values.");
+  }
+  return data;
+};
+const fmt = (n) => (n === null || n === undefined ? "–" : Number(n).toFixed(2));
+let expiryCode = "DEC";
+let state = null, lastLogId = 0, logs = [], logHideBelow = 0;
+const cards = new Map();
+
+// ---- tabs ---------------------------------------------------------------
+document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
+  for (const v of ["dashboard", "logs", "settings"])
+    $("view-" + v).classList.toggle("hidden", v !== tab.dataset.view);
+  if (tab.dataset.view === "settings") loadSettings();
+}));
+document.querySelectorAll("[data-close]").forEach((b) =>
+  b.addEventListener("click", () => b.closest(".modal").classList.add("hidden")));
+
+// ---- live state ---------------------------------------------------------
+function connect() {
+  let ws;
+  try { ws = new WebSocket(`ws://${location.host}/ws`); } catch { return poll(); }
+  ws.onmessage = (ev) => render(JSON.parse(ev.data));
+  ws.onclose = () => setTimeout(connect, 1500);
+  ws.onerror = () => ws.close();
+}
+async function poll() {
+  try { render(await api("GET", "/api/state")); } catch { /* server away */ }
+  setTimeout(poll, 1000);
+}
+
+function render(s) {
+  state = s;
+  $("clock").textContent = new Date(s.time * 1000).toLocaleTimeString();
+  const badge = $("modeBadge");
+  badge.textContent = s.mode === "demo" ? "Demo data" : "Live";
+  badge.className = "badge " + s.mode;
+  const ob = $("ordersBtn");
+  ob.textContent = "Orders: " + (s.orders_on ? "ON" : "OFF");
+  ob.className = "btn " + (s.orders_on ? "on" : "off");
+  $("ordersSwitch").checked = s.orders_on;
+  $("ordersHelp").textContent = s.mode === "demo"
+    ? "Demo mode: when ON, fills are simulated. Nothing is sent to MT5."
+    : s.orders_allowed
+      ? "When ON, signals send real MT5 orders. OFF at every start."
+      : "Locked OFF: DESK_ORDERS_ENABLED is false in .env. Signals are logged only.";
+  $("odinInfo").textContent = `NSE Futures · ODIN · ${s.odin.connected ? "Connected" : "Not connected"}`
+    + ` · ${s.mode === "demo" ? "Demo tick feed" : "Live tick feed"} · ${s.odin.symbols} symbols`;
+  $("odinConnect").textContent = s.odin.connected ? "Connected" : "Connect";
+  $("odinConnect").disabled = s.odin.connected;
+  $("odinDisconnect").disabled = !s.odin.connected;
+  const up = s.accounts.filter((a) => a.connected).length;
+  $("mtInfo").textContent = `mt5rest bridge · ${up}/${s.accounts.length} connected`;
+  renderCards(s.pairs);
+  if (s.log_id !== lastLogId) loadLogs();
+}
+
+function renderCards(pairs) {
+  const filter = $("search").value.trim().toUpperCase();
+  const seen = new Set();
+  for (const p of pairs) {
+    seen.add(p.id);
+    let c = cards.get(p.id);
+    if (!c) { c = buildCard(p); cards.set(p.id, c); $("cards").append(c.el); }
+    updateCard(c, p);
+    const text = `${p.odin_symbol} ${p.mt_symbol} ${p.account_name}`.toUpperCase();
+    c.el.classList.toggle("hidden", !!filter && !text.includes(filter));
+  }
+  for (const [id, c] of cards) if (!seen.has(id)) { c.el.remove(); cards.delete(id); }
+  $("empty").classList.toggle("hidden", pairs.length > 0);
+}
+
+function sideBlock(title) {
+  const live = h("span", { class: "live", text: "● LIVE" });
+  const bid = h("div", { class: "px-val", text: "–" }), ask = h("div", { class: "px-val", text: "–" });
+  const ltp = h("div", { class: "ltp", text: "LTP –" });
+  const el = h("div", { class: "side" },
+    h("div", { class: "side-head" }, h("span", { text: title }), live),
+    h("div", { class: "px-row" },
+      h("div", { class: "px" }, h("div", { class: "px-label", text: "BID" }), bid),
+      h("div", { class: "px" }, h("div", { class: "px-label", text: "ASK" }), ask)),
+    ltp);
+  return { el, live, bid, ask, ltp };
+}
+
+function paramBox(pairId, field, unit, step) {
+  const input = h("input", { type: "number", step, min: "0" });
+  const btn = h("button", { title: "Save", text: "✓" });
+  const save = async () => {
+    try {
+      await api("PATCH", `/api/watch/${pairId}`, { [field]: Number(input.value) });
+      input.dataset.dirty = "";
+      btn.classList.add("saved");
+      setTimeout(() => btn.classList.remove("saved"), 1200);
+    } catch (e) { alert(e.message); }
+  };
+  input.addEventListener("input", () => { input.dataset.dirty = "1"; });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+  btn.addEventListener("click", save);
+  return { el: h("div", { class: "param" }, input, h("span", { class: "unit", text: unit }), btn), input };
+}
+
+function buildCard(p) {
+  const pairText = h("span", { class: "card-pair" });
+  const head = h("div", { class: "card-head" },
+    h("span", { class: "card-sym", text: p.odin_symbol }),
+    h("span", { class: "vs", text: "VS MT5" }), pairText,
+    h("button", { class: "x", title: "Remove", text: "×", onclick: async () => {
+      if (confirm(`Remove ${p.odin_symbol} vs ${p.mt_symbol}?`))
+        await api("DELETE", `/api/watch/${p.id}`).catch((e) => alert(e.message));
+    } }));
+  const odin = sideBlock("ODIN"), mt = sideBlock("MT API");
+  const bidDiff = h("div", { class: "diff-val", text: "–" }), askDiff = h("div", { class: "diff-val", text: "–" });
+  const spread = paramBox(p.id, "spread_pct", "%", "0.01");
+  const qty = paramBox(p.id, "qty", "qty", "any");
+  const minutes = paramBox(p.id, "minutes", "min", "1");
+  const status = h("div", { class: "status" });
+  const el = h("div", { class: "card" }, head,
+    h("div", { class: "sides" }, odin.el, mt.el),
+    h("div", { class: "diffs" },
+      h("div", {}, h("div", { class: "diff-label", text: "BID DIFF" }), bidDiff),
+      h("div", {}, h("div", { class: "diff-label", text: "ASK DIFF" }), askDiff)),
+    h("div", { class: "params" }, spread.el, qty.el, minutes.el), status);
+  return { el, pairText, odin, mt, bidDiff, askDiff, spread, qty, minutes, status };
+}
+
+function setSide(side, q) {
+  side.bid.textContent = q ? fmt(q.bid) : "–";
+  side.ask.textContent = q ? fmt(q.ask) : "–";
+  side.ltp.textContent = "LTP " + (q && q.ltp ? fmt(q.ltp) : "–");
+  side.live.textContent = q && q.live ? "● LIVE" : "● NO DATA";
+  side.live.classList.toggle("stale", !(q && q.live));
+}
+function setDiff(el, v) {
+  el.textContent = v === null ? "–" : (v < 0 ? "-₹" : "₹") + Math.abs(v).toFixed(2);
+  el.className = "diff-val " + (v === null ? "" : v >= 0 ? "pos" : "neg");
+}
+function setInput(input, v) {
+  if (document.activeElement !== input && !input.dataset.dirty) input.value = v;
+}
+function updateCard(c, p) {
+  c.pairText.textContent = `${p.account_name} · ${p.mt_symbol}`;
+  setSide(c.odin, p.odin); setSide(c.mt, p.mt);
+  setDiff(c.bidDiff, p.bid_diff); setDiff(c.askDiff, p.ask_diff);
+  setInput(c.spread.input, p.spread_pct); setInput(c.qty.input, p.qty); setInput(c.minutes.input, p.minutes);
+  c.status.replaceChildren(
+    `gap ${fmt(p.gap)} · threshold ${fmt(p.threshold)} · `, h("b", { text: p.state }),
+    p.last_action ? ` · last: ${p.last_action}` : "");
+}
+$("search").addEventListener("input", () => state && renderCards(state.pairs));
+
+// ---- orders switch ------------------------------------------------------
+async function setOrders(enabled) {
+  if (enabled && state && state.mode === "live" &&
+      !confirm("Turn order sending ON? Signals will send real MT5 orders.")) {
+    $("ordersSwitch").checked = false; return;
+  }
+  try { await api("POST", "/api/orders", { enabled }); }
+  catch (e) { alert(e.message); $("ordersSwitch").checked = false; }
+}
+$("ordersBtn").addEventListener("click", () => setOrders(!(state && state.orders_on)));
+$("ordersSwitch").addEventListener("change", (e) => setOrders(e.target.checked));
+$("odinConnect").addEventListener("click", () => api("POST", "/api/odin/connect").catch((e) => alert(e.message)));
+$("odinDisconnect").addEventListener("click", () => api("POST", "/api/odin/disconnect").catch((e) => alert(e.message)));
+
+// ---- logs ---------------------------------------------------------------
+async function loadLogs() {
+  try {
+    const rows = await api("GET", `/api/logs?after=${lastLogId}`);
+    if (!rows.length) return;
+    lastLogId = rows[rows.length - 1].id;
+    logs = logs.concat(rows).slice(-2000);
+    renderLogs();
+  } catch { /* retry on next state */ }
+}
+function renderLogs() {
+  const level = $("logLevel").value;
+  const rows = logs.filter((r) => r.id > logHideBelow && (!level || r.level === level)).slice(-500).reverse();
+  $("logBody").replaceChildren(...rows.map((r) => h("tr", {},
+    h("td", { text: new Date(r.ts * 1000).toLocaleTimeString() }),
+    h("td", {}, h("span", { class: "lvl " + r.level, text: r.level })),
+    h("td", { text: r.symbol || "–" }), h("td", { text: r.message }))));
+}
+$("logLevel").addEventListener("change", renderLogs);
+$("logClear").addEventListener("click", () => { logHideBelow = lastLogId; renderLogs(); });
+
+// ---- settings -----------------------------------------------------------
+async function loadSettings() {
+  const s = await api("GET", "/api/settings");
+  $("intervalInput").value = s.interval_ms;
+  $("connBody").replaceChildren(...Object.entries(s.connection).map(([k, v]) =>
+    h("tr", {}, h("td", { text: k }), h("td", { text: String(v) }))));
+}
+$("intervalSave").addEventListener("click", async () => {
+  try { await api("POST", "/api/settings", { interval_ms: Number($("intervalInput").value) }); }
+  catch (e) { alert(e.message); }
+});
+
+// ---- Add Stock modal ----------------------------------------------------
+let odinSymbols = [], mtSymbols = [], odinPicked = new Set(), mtPicked = "";
+function drawOdin() {
+  const f = $("odinSearch").value.trim().toUpperCase();
+  const rows = odinSymbols.filter((s) => s.includes(f)).slice(0, 400);
+  $("odinList").replaceChildren(...rows.map((s) => {
+    const box = h("input", { type: "checkbox" });
+    box.checked = odinPicked.has(s);
+    const row = h("label", { class: "item" }, box, h("span", { text: s }));
+    box.addEventListener("change", () => { box.checked ? odinPicked.add(s) : odinPicked.delete(s); });
+    return row;
+  }));
+}
+function drawMt() {
+  const f = $("mtSearch").value.trim().toUpperCase();
+  const onlyExpiry = $("mtExpiry").checked;
+  const rows = mtSymbols
+    .filter((s) => s.toUpperCase().includes(f))
+    .filter((s) => !onlyExpiry || s.toUpperCase().endsWith(expiryCode))
+    .slice(0, 400);
+  $("mtList").replaceChildren(...rows.map((s) =>
+    h("div", { class: "item" + (s === mtPicked ? " sel" : ""), text: s,
+               onclick: () => { mtPicked = s; drawMt(); } })));
+  $("mtExpiryLabel").textContent = `Only ${expiryCode} contracts`;
+  $("mtHint").textContent = odinPicked.size > 1 || !mtPicked
+    ? `Each ODIN symbol is matched to its ${expiryCode} contract automatically (ABB -> ABB${expiryCode}).`
+    : `Selected: ${mtPicked} for ${[...odinPicked][0]}.`;
+}
+async function loadMtSymbols() {
+  mtSymbols = []; mtPicked = ""; drawMt();
+  const id = $("mtAccount").value;
+  if (!id) return;
+  try { mtSymbols = await api("GET", `/api/accounts/${encodeURIComponent(id)}/symbols`); }
+  catch (e) { $("addMsg").textContent = e.message; }
+  drawMt();
+}
+$("addStockBtn").addEventListener("click", async () => {
+  $("addMsg").textContent = ""; odinPicked = new Set(); $("odinAll").checked = false;
+  $("odinSearch").value = ""; $("mtSearch").value = "";
+  $("addModal").classList.remove("hidden");
+  expiryCode = (await api("GET", "/api/expiry").catch(() => ({ expiry: "DEC" }))).expiry;
+  odinSymbols = await api("GET", "/api/odin/symbols").catch(() => []);
+  $("odinCount").textContent = `ODIN — pick first (${odinSymbols.length} symbols)`;
+  $("odinAllLabel").textContent = `Select all (${odinSymbols.length})`;
+  drawOdin();
+  $("mtAccount").replaceChildren(...(state ? state.accounts : []).map((a) =>
+    h("option", { value: a.id, text: `${a.name} · ${a.connected ? "online" : "offline"}` })));
+  loadMtSymbols();
+});
+$("odinSearch").addEventListener("input", drawOdin);
+$("mtSearch").addEventListener("input", drawMt);
+$("mtExpiry").addEventListener("change", drawMt);
+$("mtAccount").addEventListener("change", loadMtSymbols);
+$("odinAll").addEventListener("change", (e) => {
+  odinPicked = new Set(e.target.checked ? odinSymbols : []); drawOdin();
+});
+$("addConfirm").addEventListener("click", async () => {
+  const picks = [...odinPicked];
+  const account = $("mtAccount").value;
+  if (!picks.length) { $("addMsg").textContent = "Pick at least one ODIN symbol."; return; }
+  if (!account) { $("addMsg").textContent = "Connect an MT5 account first (Manage MT5 Accounts)."; return; }
+  // With one ODIN symbol, the picked MT5 symbol is used. Otherwise the server
+  // matches each ODIN symbol to its expiry-month contract.
+  const mt_symbol = picks.length === 1 ? mtPicked : "";
+  try {
+    const r = await api("POST", "/api/watch", { odin_symbols: picks, account_id: account, mt_symbol });
+    if (r.missing && r.missing.length) {
+      const shown = r.missing.slice(0, 8).join(", ") + (r.missing.length > 8 ? ` +${r.missing.length - 8} more` : "");
+      alert(`Added ${r.added}. No ${r.expiry} contract on this account for: ${shown}`);
+    }
+    if (r.added) $("addModal").classList.add("hidden");
+    else $("addMsg").textContent = "Nothing added: those pairs are already on the watchlist.";
+  } catch (e) { $("addMsg").textContent = e.message; }
+});
+
+// ---- Manage MT5 Accounts modal -----------------------------------------
+function drawAccounts() {
+  const list = state ? state.accounts : [];
+  $("acctList").replaceChildren(...list.map((a) => {
+    const cd = h("select", { class: "input narrow", title: "Cool-down per stock" },
+      ...[0, 10, 20, 30, 40, 60].map((s) => {
+        const o = h("option", { value: String(s), text: s ? `Cool-down ${s}s` : "Cool-down off" });
+        o.selected = s === a.cooldown_s; return o;
+      }));
+    cd.addEventListener("change", () =>
+      api("PATCH", `/api/accounts/${encodeURIComponent(a.id)}`, { cooldown_s: Number(cd.value) })
+        .catch((e) => alert(e.message)));
+    return h("div", { class: "acct" },
+      h("div", { class: "acct-top" },
+        h("span", { class: "acct-name", text: a.name }),
+        h("span", { class: "pill", text: a.connected ? "CONNECTED" : "OFFLINE" }),
+        a.investor ? h("span", { class: "pill ro", text: "INVESTOR · READ-ONLY" }) : "",
+        h("span", { class: "spacer" }), cd,
+        h("button", { class: "btn btn-red", text: "Disconnect", onclick: async () => {
+          if (!confirm(`Disconnect ${a.name}?`)) return;
+          await api("DELETE", `/api/accounts/${encodeURIComponent(a.id)}`).catch((e) => alert(e.message));
+          setTimeout(drawAccounts, 300);
+        } })),
+      h("div", { class: "acct-sub", text: `#${a.login} · ${a.server}${a.currency ? " · " + a.currency : ""}`
+        + (a.proxy ? ` · SOCKS5 ${a.proxy.host}:${a.proxy.port}` : "") }));
+  }));
+}
+$("proxyOn").addEventListener("change", (e) => {
+  $("proxyBox").classList.toggle("hidden", !e.target.checked);
+});
+$("manageBtn").addEventListener("click", () => {
+  $("acctMsg").textContent = ""; drawAccounts(); $("acctModal").classList.remove("hidden");
+});
+$("acctAdd").addEventListener("click", async () => {
+  const form = $("acctForm"), f = form.elements;
+  const body = { name: f.name.value, login: f.login.value.trim(), password: f.password.value,
+                 server: f.server.value.trim(), investor: f.investor.checked };
+  if ($("proxyOn").checked) {
+    body.proxy_host = f.proxy_host.value.trim();
+    body.proxy_port = Number(f.proxy_port.value || 0);
+    body.proxy_user = f.proxy_user.value.trim();
+    body.proxy_password = f.proxy_password.value;
+    if (!body.proxy_host || !body.proxy_port) {
+      $("acctMsg").textContent = "Proxy needs a host and a port."; return;
+    }
+  }
+  f.password.value = "";
+  f.proxy_password.value = "";                     // do not keep it in the page
+  $("acctMsg").textContent = "Connecting…"; $("acctAdd").disabled = true;
+  try {
+    await api("POST", "/api/accounts", body);
+    form.reset(); $("acctMsg").textContent = "";
+    setTimeout(drawAccounts, 300);
+  } catch (e) { $("acctMsg").textContent = e.message; }
+  finally { body.password = ""; body.proxy_password = ""; $("acctAdd").disabled = false; }
+});
+
+connect();

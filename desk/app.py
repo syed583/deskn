@@ -1,0 +1,273 @@
+"""Desk web server. Binds to 127.0.0.1 only; serves the static page and the API."""
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from logging.handlers import RotatingFileHandler
+from urllib.parse import urlparse
+
+from fastapi.exceptions import RequestValidationError
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .config import ROOT, load_settings
+from .engine import Desk, DeskError
+from .mt_client import MTClient
+from .odin_adapter import normalize_tick
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+STATIC = ROOT / "static"
+
+
+def _setup_logging() -> None:
+    (ROOT / "logs").mkdir(exist_ok=True)
+    handler = RotatingFileHandler(ROOT / "logs" / "desk.log", maxBytes=2_000_000,
+                                  backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    desk_log = logging.getLogger("desk")
+    desk_log.setLevel(logging.INFO)
+    if not desk_log.handlers:
+        desk_log.addHandler(handler)
+    # httpx logs full request URLs at INFO. Connect URLs carry the password.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def _local(host_header: str | None) -> bool:
+    if not host_header:
+        return False
+    host = urlparse("//" + host_header).hostname or ""
+    return host in LOCAL_HOSTS or f"[{host}]" in LOCAL_HOSTS
+
+
+def create_app(desk: Desk | None = None) -> FastAPI:
+    settings = load_settings()
+    own_desk = desk is None
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        d = app.state.desk
+        loop_task = None
+        if own_desk:
+            _setup_logging()
+            d.add_log("OK", "", f"Desk started in {d.mode.upper()} mode. Orders OFF.")
+            if d.mode == "live":
+                asyncio.create_task(_connect_env_account(d))
+                await d.odin_connect()
+            loop_task = asyncio.create_task(d.run())
+        yield
+        if loop_task:
+            loop_task.cancel()
+        if d.adapter:
+            await d.adapter.stop()
+        if d.mt and own_desk:
+            await d.mt.aclose()
+
+    app = FastAPI(title="Desk", lifespan=lifespan, docs_url=None, redoc_url=None)
+    if desk is None:
+        mt = MTClient(settings.mt_base_url, settings.mt_api_key) if settings.mode == "live" else None
+        desk = Desk(settings, mt=mt)
+    app.state.desk = desk
+    d = desk
+
+    @app.middleware("http")
+    async def local_only(request: Request, call_next):
+        # Refuse other sites' pages (and DNS rebinding) reaching the local API.
+        origin = request.headers.get("origin")
+        if not _local(request.headers.get("host")) or (
+                origin and (urlparse(origin).hostname or "") not in LOCAL_HOSTS):
+            return JSONResponse({"detail": "local access only"}, status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def bad_input(_: Request, exc: RequestValidationError):
+        # The default 422 body echoes the input (it could hold a password).
+        fields = sorted({str(e["loc"][-1]) for e in exc.errors() if e.get("loc")})
+        return JSONResponse({"detail": "Invalid value: " + ", ".join(fields)}, status_code=422)
+
+    @app.exception_handler(DeskError)
+    async def desk_error(_: Request, exc: DeskError):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.get("/")
+    async def index():
+        return FileResponse(STATIC / "index.html")
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    @app.get("/api/state")
+    async def state():
+        return d.snapshot()
+
+    @app.websocket("/ws")
+    async def ws(sock: WebSocket):
+        origin = sock.headers.get("origin")
+        if not _local(sock.headers.get("host")) or (
+                origin and (urlparse(origin).hostname or "") not in LOCAL_HOSTS):
+            await sock.close(code=1008)
+            return
+        await sock.accept()
+        try:
+            while True:
+                await sock.send_json(d.snapshot())
+                await asyncio.sleep(d.interval_ms / 1000)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+
+    @app.get("/api/logs")
+    async def logs(after: int = 0):
+        return d.logs_after(after)
+
+    @app.get("/api/settings")
+    async def get_settings():
+        return {"interval_ms": d.interval_ms, "mode": d.mode,
+                "orders_on": d.orders_effective(),
+                "connection": d.settings.connection_info()}
+
+    class IntervalIn(BaseModel):
+        interval_ms: int = Field(ge=250, le=5000)
+
+    @app.post("/api/settings")
+    async def post_settings(body: IntervalIn):
+        d.set_interval(body.interval_ms)
+        return {"interval_ms": d.interval_ms}
+
+    class OrdersIn(BaseModel):
+        enabled: bool
+
+    @app.post("/api/orders")
+    async def orders(body: OrdersIn):
+        d.set_orders(body.enabled)
+        return {"orders_on": d.orders_effective()}
+
+    # ---- ODIN ----------------------------------------------------------
+    @app.post("/api/odin/connect")
+    async def odin_connect():
+        await d.odin_connect()
+        return {"ok": True}
+
+    @app.post("/api/odin/disconnect")
+    async def odin_disconnect():
+        await d.odin_disconnect()
+        return {"ok": True}
+
+    @app.get("/api/odin/symbols")
+    async def odin_symbols():
+        return d.odin_symbols()
+
+    @app.post("/api/odin/tick")
+    async def odin_tick(request: Request):
+        """Webhook target for OdinServer (ticks pushed as JSON)."""
+        if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+            raise HTTPException(403, "local access only")
+        try:
+            data = await request.json()
+        except ValueError:
+            raise HTTPException(400, "JSON expected")
+        by_token = {v: k for k, v in d.token_map.items()}
+        count = 0
+        for raw in data if isinstance(data, list) else [data]:
+            tick = normalize_tick(raw, by_token, d.token_map)
+            if tick:
+                d.on_odin_tick(tick)
+                count += 1
+        if count and not d.odin_connected:
+            d._odin_status(True, "receiving webhook ticks")
+        return {"accepted": count}
+
+    # ---- MT5 accounts --------------------------------------------------
+    class AccountIn(BaseModel):
+        name: str = Field(default="", max_length=60)
+        login: str = Field(max_length=20)
+        password: str = Field(max_length=200)
+        server: str = Field(max_length=120)
+        investor: bool = False
+        proxy_host: str = Field(default="", max_length=255)
+        proxy_port: int = Field(default=0, ge=0, le=65535)
+        proxy_user: str = Field(default="", max_length=120)
+        proxy_password: str = Field(default="", max_length=200)
+
+    @app.get("/api/accounts")
+    async def accounts():
+        return [a.public() for a in d.accounts.values()]
+
+    @app.post("/api/accounts")
+    async def add_account(body: AccountIn):
+        # The password is used for the connect call and then dropped. It is
+        # not stored, not logged and not returned.
+        proxy = None
+        if body.proxy_host.strip():
+            proxy = {"host": body.proxy_host, "port": body.proxy_port,
+                     "user": body.proxy_user, "password": body.proxy_password}
+        acct = await d.add_account(body.name, body.login, body.password,
+                                   body.server, body.investor, proxy=proxy)
+        return acct.public()
+
+    @app.delete("/api/accounts/{account_id}")
+    async def remove_account(account_id: str):
+        await d.remove_account(account_id)
+        return {"ok": True}
+
+    class CooldownIn(BaseModel):
+        cooldown_s: int
+
+    @app.patch("/api/accounts/{account_id}")
+    async def patch_account(account_id: str, body: CooldownIn):
+        d.set_cooldown(account_id, body.cooldown_s)
+        return d.accounts[account_id].public()
+
+    @app.get("/api/accounts/{account_id}/symbols")
+    async def account_symbols(account_id: str):
+        return await d.account_symbols(account_id)
+
+    # ---- watchlist -----------------------------------------------------
+    class WatchIn(BaseModel):
+        odin_symbols: list[str] = Field(max_length=500)
+        account_id: str
+        mt_symbol: str = Field(default="", max_length=64)
+
+    @app.post("/api/watch")
+    async def add_watch(body: WatchIn):
+        added, missing = d.add_pairs(body.odin_symbols, body.account_id, body.mt_symbol)
+        return {"added": len(added), "missing": missing, "expiry": d.settings.expiry}
+
+    @app.get("/api/expiry")
+    async def expiry():
+        return {"expiry": d.settings.expiry}
+
+    class WatchPatch(BaseModel):
+        spread_pct: float | None = None
+        qty: float | None = None
+        minutes: float | None = None
+
+    @app.patch("/api/watch/{pair_id}")
+    async def patch_watch(pair_id: str, body: WatchPatch):
+        d.update_pair(pair_id, body.spread_pct, body.qty, body.minutes)
+        return {"ok": True}
+
+    @app.delete("/api/watch/{pair_id}")
+    async def delete_watch(pair_id: str):
+        d.remove_pair(pair_id)
+        return {"ok": True}
+
+    return app
+
+
+async def _connect_env_account(d: Desk) -> None:
+    s = d.settings
+    if not (s.mt_login and s.mt_password and s.mt_server):
+        d.add_log("WARN", "", "No MT account in .env (MT_LOGIN / MT_PASSWORD / MT_SERVER). "
+                              "Add one under Manage MT5 Accounts.")
+        return
+    try:
+        await d.add_account("MT5 (.env)", s.mt_login, s.mt_password, s.mt_server,
+                            s.mt_investor, account_id="env")
+    except DeskError:
+        pass                                   # already logged, without secrets
+
+
+app = create_app()
