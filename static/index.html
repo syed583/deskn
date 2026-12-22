@@ -25,6 +25,7 @@
 
 <nav class="tabs">
   <button class="tab active" data-view="dashboard">Dashboard</button>
+  <button class="tab" data-view="trades">Trades</button>
   <button class="tab" data-view="logs">Logs</button>
   <button class="tab" data-view="settings">Settings</button>
 </nav>
@@ -63,6 +64,25 @@
     </div>
     <div id="cards" class="cards"></div>
     <div id="empty" class="empty hidden">No stocks watched yet. Use “+ Add Stock”.</div>
+  </section>
+
+  <section id="view-trades" class="view hidden">
+    <div class="toolbar">
+      <select id="tradeStatus" class="input narrow">
+        <option value="">All statuses</option>
+        <option>FILLED</option><option>DEMO FILL</option><option>NOT FILLED</option>
+        <option>FAILED</option><option>BLOCKED</option>
+      </select>
+      <input id="tradeSearch" class="input" type="search" placeholder="Search symbol or account">
+      <span class="spacer"></span>
+      <a class="btn" href="/api/trades.csv">Download CSV</a>
+    </div>
+    <table class="table">
+      <thead><tr><th>Time</th><th>Account</th><th>Symbol</th><th>Side</th><th>Qty</th>
+        <th>Price</th><th>Ticket</th><th>Status</th><th>Note</th></tr></thead>
+      <tbody id="tradeBody"></tbody>
+    </table>
+    <div id="tradeEmpty" class="empty hidden">No orders yet. Trades appear here as they happen.</div>
   </section>
 
   <section id="view-logs" class="view hidden">

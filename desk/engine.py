@@ -100,6 +100,9 @@ class Desk:
         self.cooldowns = rules.CooldownBook()
         self.logs: deque[dict] = deque(maxlen=2000)
         self._log_id = 0
+        self.trades: deque[dict] = deque(maxlen=5000)
+        self.trades_file = (state_file.parent / "trades.jsonl") if state_file else None
+        self._load_trades()
         self._warned: dict[str, float] = {}
         self._tasks: set[asyncio.Task] = set()
         self._demo_ticket = 1000
@@ -131,6 +134,41 @@ class Desk:
         if now - self._warned.get(key, -1e9) >= every:
             self._warned[key] = now
             self.add_log("WARN", symbol, message)
+
+    # ---- trade history ---------------------------------------------------
+    def _load_trades(self) -> None:
+        if not self.trades_file or not self.trades_file.is_file():
+            return
+        try:
+            lines = self.trades_file.read_text(encoding="utf-8").splitlines()[-5000:]
+        except OSError:
+            return
+        for line in lines:
+            try:
+                self.trades.append(json.loads(line))
+            except ValueError:
+                continue
+
+    def _record(self, p: "Pair", acct: "Account", side: str, price: float,
+                order: dict | None = None, status: str = "", error: str = "") -> None:
+        """One row per order attempt. No passwords or tokens are stored."""
+        order = order or {}
+        row = {"ts": self.now(), "account": acct.name, "symbol": p.odin_symbol,
+               "mt_symbol": p.mt_symbol, "side": side, "qty": p.qty,
+               "price": price, "ticket": order.get("ticket") or "",
+               "state": order.get("state", "") if order else "",
+               "status": status, "error": error, "mode": self.mode}
+        self.trades.append(row)
+        if self.trades_file:
+            try:
+                self.trades_file.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.trades_file, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row) + "\n")
+            except OSError:
+                pass
+
+    def trades_list(self, limit: int = 500) -> list[dict]:
+        return list(self.trades)[-limit:][::-1]
 
     def logs_after(self, after: int = 0) -> list[dict]:
         return [e for e in self.logs if e["id"] > after]
@@ -487,6 +525,8 @@ class Desk:
         self.cooldowns.mark(acct.id, p.odin_symbol, now)
         if acct.investor:
             p.last_action = f"{side} not sent (investor account)"
+            self._record(p, acct, side, mq.ask if side == "BUY" else mq.bid,
+                         status="BLOCKED", error="investor (read-only) account")
             self.add_log("WARN", p.odin_symbol,
                          f"{side} signal on {acct.name}: investor (read-only) account, "
                          f"order not sent. {detail}")
@@ -514,10 +554,14 @@ class Desk:
                          f"{side} {p.qty:g} {p.mt_symbol} on {acct.name}: {tag}, "
                          f"ticket {order.get('ticket')}, price {fill_price}, "
                          f"state {order.get('state')}")
+            status = ("DEMO FILL" if self.mode == "demo" else
+                      "FILLED" if filled else "NOT FILLED")
+            self._record(p, acct, side, fill_price, order, status=status)
             if side == "BUY" and filled:
                 # The lock starts only on a confirmed fill in this account.
                 self.locks.start(p.odin_symbol, acct.id, p.minutes, self.now())
         except MTError as exc:
+            self._record(p, acct, side, price, status="FAILED", error=str(exc))
             p.last_action = f"{side} failed"
             self.add_log("ERR", p.odin_symbol,
                          f"{side} {p.qty:g} {p.mt_symbol} on {acct.name} failed: {exc}")

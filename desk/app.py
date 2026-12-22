@@ -121,6 +121,25 @@ def create_app(desk: Desk | None = None) -> FastAPI:
         except (WebSocketDisconnect, RuntimeError):
             pass
 
+    @app.get("/api/trades")
+    async def trades(limit: int = 500):
+        return d.trades_list(max(1, min(limit, 5000)))
+
+    @app.get("/api/trades.csv")
+    async def trades_csv():
+        import csv, io, datetime as _dt
+        from fastapi.responses import Response
+        buf = io.StringIO()
+        cols = ["time", "account", "symbol", "mt_symbol", "side", "qty", "price",
+                "ticket", "state", "status", "error", "mode"]
+        w = csv.writer(buf)
+        w.writerow(cols)
+        for r in reversed(d.trades_list(5000)):
+            t = _dt.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M:%S")
+            w.writerow([t] + [r.get(c, "") for c in cols[1:]])
+        return Response(buf.getvalue(), media_type="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=desk-trades.csv"})
+
     @app.get("/api/logs")
     async def logs(after: int = 0):
         return d.logs_after(after)

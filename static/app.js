@@ -33,9 +33,10 @@ const cards = new Map();
 // ---- tabs ---------------------------------------------------------------
 document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
-  for (const v of ["dashboard", "logs", "settings"])
+  for (const v of ["dashboard", "trades", "logs", "settings"])
     $("view-" + v).classList.toggle("hidden", v !== tab.dataset.view);
   if (tab.dataset.view === "settings") loadSettings();
+  if (tab.dataset.view === "trades") loadTrades();
 }));
 document.querySelectorAll("[data-close]").forEach((b) =>
   b.addEventListener("click", () => b.closest(".modal").classList.add("hidden")));
@@ -236,6 +237,33 @@ function renderLogs() {
 }
 $("logLevel").addEventListener("change", renderLogs);
 $("logClear").addEventListener("click", () => { logHideBelow = lastLogId; renderLogs(); });
+
+// ---- trade history ------------------------------------------------------
+let tradeRows = [];
+async function loadTrades() {
+  try { tradeRows = await api("GET", "/api/trades?limit=500"); } catch { return; }
+  renderTrades();
+}
+function renderTrades() {
+  const st = $("tradeStatus").value, q = $("tradeSearch").value.trim().toUpperCase();
+  const rows = tradeRows.filter((r) => (!st || r.status === st) &&
+    (!q || `${r.symbol} ${r.mt_symbol} ${r.account}`.toUpperCase().includes(q)));
+  const colour = { FILLED: "pos", "DEMO FILL": "pos", FAILED: "neg", "NOT FILLED": "neg", BLOCKED: "" };
+  $("tradeBody").replaceChildren(...rows.map((r) => h("tr", {},
+    h("td", { text: new Date(r.ts * 1000).toLocaleString() }),
+    h("td", { text: r.account }),
+    h("td", { text: r.mt_symbol }),
+    h("td", {}, h("span", { class: "lvl " + (r.side === "BUY" ? "OK" : "ERR"), text: r.side })),
+    h("td", { text: String(r.qty) }),
+    h("td", { text: r.price ? Number(r.price).toFixed(2) : "–" }),
+    h("td", { text: r.ticket || "–" }),
+    h("td", {}, h("b", { class: colour[r.status] || "", text: r.status })),
+    h("td", { text: r.error || (r.mode === "demo" ? "simulated" : "") }))));
+  $("tradeEmpty").classList.toggle("hidden", rows.length > 0);
+}
+$("tradeStatus").addEventListener("change", renderTrades);
+$("tradeSearch").addEventListener("input", renderTrades);
+setInterval(() => { if (!$("view-trades").classList.contains("hidden")) loadTrades(); }, 2000);
 
 // ---- settings -----------------------------------------------------------
 async function loadSettings() {

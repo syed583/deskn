@@ -299,3 +299,30 @@ def test_proxy_password_is_used_but_never_kept(monkeypatch):
     blob = json.dumps(acct.public()) + repr(acct) + json.dumps(desk.snapshot()) + json.dumps(list(desk.logs))
     assert "pp-secret" not in blob and SECRET not in blob
     assert acct.public()["proxy"] == {"host": "10.0.0.5", "port": 1080, "user": "pu"}
+
+
+def test_trade_history_records_fill_failure_and_block(tmp_path):
+    desk, mt, clock, pair = live_desk()
+    desk.state_file = tmp_path / "state.json"
+    desk.trades_file = tmp_path / "trades.jsonl"
+    desk.set_orders(True)
+    feed(desk, clock)
+    step(desk)
+    row = desk.trades_list()[0]
+    assert row["status"] == "FILLED" and row["side"] == "SELL" and row["qty"] == 1
+    assert row["symbol"] == "MANAPPURAM" and row["ticket"] == 101
+    assert SECRET not in json.dumps(row)
+    assert (tmp_path / "trades.jsonl").read_text(encoding="utf-8").count("\n") == 1
+
+    desk2, mt2, clock2, pair2 = live_desk(fail="Not enough money")
+    desk2.set_orders(True)
+    feed(desk2, clock2)
+    step(desk2)
+    assert desk2.trades_list()[0]["status"] == "FAILED"
+    assert "Not enough money" in desk2.trades_list()[0]["error"]
+
+    desk3, mt3, clock3, _ = live_desk(investor=True)
+    desk3.set_orders(True)
+    feed(desk3, clock3)
+    step(desk3)
+    assert desk3.trades_list()[0]["status"] == "BLOCKED" and mt3.orders == []
