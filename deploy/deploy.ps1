@@ -2,7 +2,8 @@
 # Pulls the latest code, updates packages, restarts Desk, checks the health endpoint.
 # Stops if there are local changes, so nothing is overwritten.
 param([string]$Branch = "feature/desk-local")
-$ErrorActionPreference = "Stop"
+# git prints progress and notes on stderr; that is not a failure, so checks use $LASTEXITCODE.
+$ErrorActionPreference = "Continue"
 Set-Location C:\Desk
 
 $dirty = git status --porcelain
@@ -12,10 +13,12 @@ if ($dirty) {
     exit 1
 }
 
-git fetch origin
-git checkout $Branch
-git pull --ff-only origin $Branch
+git fetch origin 2>&1 | Out-Null
+if ((git rev-parse --abbrev-ref HEAD) -ne $Branch) { git checkout $Branch 2>&1 | Out-Null }
+git pull --ff-only origin $Branch 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Host "git pull failed. Nothing was restarted."; exit 1 }
 & .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt
+if ($LASTEXITCODE -ne 0) { Write-Host "Package install failed. Nothing was restarted."; exit 1 }
 
 # Stop whatever is serving port 8765 (Desk only), then start it again.
 Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue |
