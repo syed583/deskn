@@ -20,6 +20,8 @@ from .simulator import DEMO_SYMBOLS, Simulator, demo_mt_symbols
 
 log = logging.getLogger("desk")
 STALE_SECONDS = 5.0
+FEED_SILENCE_SECONDS = 5.0    # no ODIN tick at all for this long = feed lost
+PRICE_FREEZE_SECONDS = 5.0    # one card's ODIN price unchanged this long = no trade on it
 STATE_FILE = ROOT / "data" / "desk_state.json"
 
 
@@ -108,6 +110,11 @@ class Desk:
         self._demo_ticket = 1000
         self.odin_connected = False
         self.odin_note = ""
+        self.odin_last_tick = 0.0                  # last time any ODIN tick arrived
+        self.odin_moved: dict[str, float] = {}     # symbol -> last time its price changed
+        self.feed_state = ""                       # "" | "lost" | "back"
+        self.alert: dict | None = None             # popup shown in the page
+        self._alert_id = 0
         self.token_map: dict[str, str] = {}
         self.adapter: OdinTcpAdapter | None = None
         self._saved_cooldowns: dict[str, int] = {}
@@ -209,13 +216,46 @@ class Desk:
             pass
 
     # ---- orders switch -------------------------------------------------
+    def _alert(self, level: str, text: str) -> None:
+        self._alert_id += 1
+        self.alert = {"id": self._alert_id, "level": level, "text": text, "ts": self.now()}
+        self.add_log("ERR" if level == "error" else "OK", "", text)
+
+    def _feed_lost(self, reason: str) -> None:
+        """ODIN is down or silent. Auto trading goes OFF and stays OFF until a person turns it on."""
+        if self.feed_state == "lost":
+            return
+        was_on = self.orders_switch
+        self.orders_switch = False
+        self.feed_state = "lost"
+        self._alert("error", f"ODIN feed lost: {reason}. "
+                    + ("Auto trading turned OFF." if was_on else "Auto trading is OFF."))
+
+    def _feed_back(self) -> None:
+        if self.feed_state != "lost":
+            return
+        self.feed_state = "back"
+        self._alert("ok", "ODIN feed is back. Auto trading is still OFF. "
+                    "Press Auto trading to turn it ON again.")
+
+    def _feed_watchdog(self, now: float) -> None:
+        if not self.orders_switch:
+            return
+        if not self.odin_connected:
+            self._feed_lost("ODIN disconnected")
+        elif now - self.odin_last_tick > FEED_SILENCE_SECONDS:
+            self._feed_lost(f"no ODIN tick for {FEED_SILENCE_SECONDS:g} s")
+
     def orders_effective(self) -> bool:
         """Auto trading is on only when the one switch is on. It starts OFF on
         every Desk start."""
         return self.orders_switch
 
     def set_orders(self, enabled: bool) -> None:
+        if enabled and not self.odin_connected:
+            raise DeskError("ODIN feed is not connected. Connect ODIN before turning Auto trading ON.")
         self.orders_switch = bool(enabled)
+        self.feed_state = ""
         if self.mode == "demo":
             note = "ON (demo: fills are simulated, nothing is sent to MT)" if self.orders_switch else "OFF"
         else:
@@ -383,13 +423,27 @@ class Desk:
 
     # ---- ODIN ----------------------------------------------------------
     def on_odin_tick(self, tick: dict) -> None:
-        self.odin_quotes[tick["symbol"]] = Quote(tick["bid"], tick["ask"],
-                                                 tick.get("ltp") or 0.0, self.now())
+        now = self.now()
+        sym = tick["symbol"]
+        new = Quote(tick["bid"], tick["ask"], tick.get("ltp") or 0.0, now)
+        old = self.odin_quotes.get(sym)
+        if old is None or (old.bid, old.ask, old.ltp) != (new.bid, new.ask, new.ltp):
+            self.odin_moved[sym] = now
+        self.odin_quotes[sym] = new
+        self.odin_last_tick = now
+        if self.feed_state == "lost":
+            self._feed_back()
 
     def _odin_status(self, ok: bool, note: str) -> None:
-        if ok != self.odin_connected:
+        was = self.odin_connected
+        if ok != was:
             self.add_log("OK" if ok else "WARN", "", f"ODIN: {note}")
         self.odin_connected, self.odin_note = ok, note
+        if ok:
+            self.odin_last_tick = self.now()      # grace period after (re)connect
+            self._feed_back()
+        elif was or self.orders_switch:
+            self._feed_lost("ODIN disconnected")
 
     def _resubscribe(self) -> None:
         if self.adapter and self.mode == "live":
@@ -408,12 +462,11 @@ class Desk:
 
     async def odin_disconnect(self) -> None:
         if self.mode == "demo":
-            self.odin_connected = False
-            self.add_log("WARN", "", "ODIN (demo feed) disconnected")
+            self._odin_status(False, "demo feed disconnected")
             return
         if self.adapter:
             await self.adapter.stop()
-        self.odin_connected = False
+        self._odin_status(False, "disconnected")
 
     # ---- loop ----------------------------------------------------------
     def _spawn(self, coro) -> None:
@@ -434,6 +487,7 @@ class Desk:
     async def tick(self, wait_orders: bool = True) -> None:
         now = self.now()
         await self._refresh_quotes(now)
+        self._feed_watchdog(now)
         jobs = [job for job in (self._evaluate(p, now) for p in list(self.pairs.values())) if job]
         # Several symbols can fire at once: all of them are traded.
         if wait_orders:
@@ -448,7 +502,7 @@ class Desk:
             if self.odin_connected:
                 for sym in {p.odin_symbol for p in self.pairs.values()}:
                     b, a, l = self.sim.odin_quote(sym)
-                    self.odin_quotes[sym] = Quote(b, a, l, now)
+                    self.on_odin_tick({"symbol": sym, "bid": b, "ask": a, "ltp": l})
             for p in self.pairs.values():
                 acct = self.accounts.get(p.account_id)
                 if acct and acct.connected:
@@ -491,6 +545,9 @@ class Desk:
             return None
         if now - oq.ts > STALE_SECONDS or now - mq.ts > STALE_SECONDS:
             p.state, p.sig_on = "stale quote: no signal", False
+            return None
+        if now - self.odin_moved.get(p.odin_symbol, 0.0) > PRICE_FREEZE_SECONDS:
+            p.state, p.sig_on = "ODIN price not moving for 5 s: no trade", False
             return None
         sell = rules.sell_decision(oq.bid, oq.ask, mq.bid, mq.ask, p.spread_pct)
         buy = rules.buy_decision(oq.bid, oq.ask, mq.bid, mq.ask, p.spread_pct)
@@ -599,6 +656,8 @@ class Desk:
             "mode": self.mode, "time": now, "interval_ms": self.interval_ms,
             "orders_on": self.orders_effective(),
             "orders_allowed": True,
+            "feed_state": self.feed_state,
+            "alert": self.alert,
             "odin": {"connected": self.odin_connected, "note": self.odin_note,
                      "symbols": len(self.odin_symbols())},
             "accounts": [a.public() for a in self.accounts.values()],

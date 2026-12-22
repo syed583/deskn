@@ -54,6 +54,13 @@ async function poll() {
   setTimeout(poll, 1000);
 }
 
+let shownAlertId = 0;
+function showFeedPopup(alert) {
+  $("feedTitle").textContent = alert.level === "error" ? "ODIN feed problem" : "ODIN feed back";
+  $("feedText").textContent = alert.text;
+  $("feedModal").classList.remove("hidden");
+}
+
 function render(s) {
   state = s;
   $("clock").textContent = new Date(s.time * 1000).toLocaleTimeString();
@@ -61,8 +68,23 @@ function render(s) {
   badge.textContent = s.mode === "demo" ? "Demo data" : "Live";
   badge.className = "badge " + s.mode;
   const ob = $("ordersBtn");
-  ob.textContent = "Auto trading: " + (s.orders_on ? "ON" : "OFF");
-  ob.className = "btn " + (s.orders_on ? "on" : "off");
+  if (s.orders_on) {
+    ob.textContent = "Auto trading: ON";
+    ob.className = "btn on";
+  } else if (s.feed_state === "lost") {
+    ob.textContent = "Auto trading: OFF (ODIN feed lost)";
+    ob.className = "btn feedlost";
+  } else if (s.feed_state === "back") {
+    ob.textContent = "Auto trading: OFF - feed back, press to turn ON";
+    ob.className = "btn feedback";
+  } else {
+    ob.textContent = "Auto trading: OFF";
+    ob.className = "btn off";
+  }
+  if (s.alert && s.alert.id !== shownAlertId) {
+    shownAlertId = s.alert.id;
+    showFeedPopup(s.alert);
+  }
   $("ordersSwitch").checked = s.orders_on;
   $("ordersHelp").textContent = s.mode === "demo"
     ? "Demo mode: when ON, fills are simulated. Nothing is sent to MT5."

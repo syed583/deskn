@@ -36,6 +36,9 @@ main { padding: 20px 24px 40px; }
 .btn-violet { background: #ecebfc; border-color: #b5aef2; color: var(--violet); }
 .btn.on { background: var(--red); border-color: var(--red); color: #fff; }
 .btn.off { background: #eef1f6; color: var(--muted); }
+.btn.feedlost { background: #b42318; border-color: #b42318; color: #fff; }
+.btn.feedback { background: #f79009; border-color: #f79009; color: #fff; animation: feedblink 1s steps(2) infinite; }
+@keyframes feedblink { 50% { opacity: .55; } }
 .row { display: flex; gap: 8px; align-items: center; }
 .brokers { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px;
   max-width: 1240px; }

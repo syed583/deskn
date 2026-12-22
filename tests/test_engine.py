@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 
 from desk.app import create_app
 from desk.config import Settings, load_settings
-from desk.engine import Account, Desk, Quote
+from desk.engine import Account, Desk, DeskError, Quote
 from desk.mt_client import MTError
 from desk.odin_adapter import load_token_map, normalize_tick
 
@@ -51,12 +51,16 @@ def live_desk(orders_enabled=True, fail=None, investor=False):
     desk.accounts["a1"] = Account(id="a1", name="Acct 1", login="111", server="Srv",
                                   investor=investor, token="tok-secret-1")
     pair = desk.add_pairs(["MANAPPURAM"], "a1", "MANAPPURAMDEC")[0][0]
+    desk.odin_connected = True                    # the ODIN feed is up in these tests
     return desk, mt, clock, pair
 
 
-def feed(desk, clock, mt_bid=266.45):
-    """Quotes from the worked example: gap 1.00 vs threshold 0.53 -> SELL."""
-    desk.odin_quotes["MANAPPURAM"] = Quote(265.40, 265.45, 265.42, clock.t)
+def feed(desk, clock, mt_bid=266.45, wiggle=0):
+    """Quotes from the worked example: gap 1.00 vs threshold 0.53 -> SELL.
+    `wiggle` moves the ODIN price a little, as a live feed would."""
+    desk.odin_connected = True
+    b = round(265.40 + wiggle * 0.05, 2)
+    desk.on_odin_tick({"symbol": "MANAPPURAM", "bid": b, "ask": round(b + 0.05, 2), "ltp": round(b + 0.02, 2)})
     desk.mt_quotes[("a1", "MANAPPURAMDEC")] = Quote(mt_bid, mt_bid + 0.15, mt_bid, clock.t)
 
 
@@ -116,9 +120,9 @@ def test_cooldown_spaces_trades_per_stock():
     desk, mt, clock, _ = live_desk()
     desk.set_orders(True)
     desk.set_cooldown("a1", 30)
-    for offset, expected in ((0, 1), (10, 1), (29, 1), (31, 2)):
+    for i, (offset, expected) in enumerate(((0, 1), (10, 1), (29, 1), (31, 2))):
         clock.t = 1_000_000.0 + offset
-        feed(desk, clock)
+        feed(desk, clock, wiggle=i)
         step(desk)
         assert len(mt.orders) == expected, offset
 
@@ -132,7 +136,7 @@ def test_minutes_lock_blocks_sell_after_buy_fill():
     step(desk)
     assert mt.orders == [] and "minutes lock" in pair.state
     clock.t += pair.minutes * 60 + 1
-    feed(desk, clock)
+    feed(desk, clock, wiggle=1)
     step(desk)
     assert len(mt.orders) == 1
 
@@ -181,7 +185,7 @@ def test_several_symbols_fire_together():
     desk.add_pairs(["ABB"], "a1", "ABBDEC")
     desk.set_orders(True)
     feed(desk, clock)
-    desk.odin_quotes["ABB"] = Quote(7486.5, 7490.0, 7488.0, clock.t)
+    desk.on_odin_tick({"symbol": "ABB", "bid": 7486.5, "ask": 7490.0, "ltp": 7488.0})
     desk.mt_quotes[("a1", "ABBDEC")] = Quote(7520.0, 7525.0, 7520.0, clock.t)
     step(desk)
     assert sorted(o[0] for o in mt.orders) == ["ABBDEC", "MANAPPURAMDEC"]
@@ -326,3 +330,68 @@ def test_trade_history_records_fill_failure_and_block(tmp_path):
     feed(desk3, clock3)
     step(desk3)
     assert desk3.trades_list()[0]["status"] == "BLOCKED" and mt3.orders == []
+
+
+def test_feed_silence_turns_auto_trading_off_and_alerts():
+    desk, mt, clock, _ = live_desk()
+    desk.set_orders(True)
+    feed(desk, clock)
+    clock.t += 6                                  # no ODIN tick for 6 s
+    step(desk)
+    assert desk.orders_effective() is False
+    assert desk.feed_state == "lost"
+    assert desk.alert["level"] == "error" and "no ODIN tick" in desk.alert["text"]
+
+
+def test_feed_disconnect_turns_off_and_alerts_even_when_off():
+    desk, mt, clock, _ = live_desk()
+    desk.set_orders(True)
+    desk._odin_status(False, "disconnected")
+    assert desk.orders_effective() is False and desk.feed_state == "lost"
+    alert_id = desk.alert["id"]
+    desk._odin_status(False, "disconnected")       # repeated failures do not re-alert
+    assert desk.alert["id"] == alert_id
+    desk2, _, clock2, _ = live_desk()
+    desk2._odin_status(False, "disconnected")      # popup when the feed drops while OFF
+    assert desk2.alert and desk2.alert["level"] == "error"
+
+
+def test_feed_back_keeps_auto_trading_off_until_pressed():
+    desk, mt, clock, _ = live_desk()
+    desk.set_orders(True)
+    desk._odin_status(False, "disconnected")
+    desk._odin_status(True, "connected")
+    assert desk.orders_effective() is False
+    assert desk.feed_state == "back" and desk.alert["level"] == "ok"
+    with_refused = False
+    try:
+        desk.set_orders(True)
+    except DeskError:
+        with_refused = True
+    assert not with_refused and desk.orders_effective() is True
+    assert desk.feed_state == ""
+
+
+def test_cannot_turn_auto_trading_on_without_feed():
+    desk, mt, clock, _ = live_desk()
+    desk._odin_status(False, "disconnected")
+    try:
+        desk.set_orders(True)
+        raise AssertionError("should refuse")
+    except DeskError as exc:
+        assert "ODIN feed is not connected" in str(exc)
+    assert desk.orders_effective() is False
+
+
+def test_frozen_odin_price_gives_no_trade_for_that_card():
+    desk, mt, clock, pair = live_desk()
+    desk.set_orders(True)
+    feed(desk, clock)
+    step(desk)
+    assert len(mt.orders) == 1
+    clock.t += 6                                  # ticks keep coming, price does not move
+    desk.on_odin_tick({"symbol": "MANAPPURAM", "bid": 265.40, "ask": 265.45, "ltp": 265.42})
+    desk.mt_quotes[("a1", "MANAPPURAMDEC")] = Quote(266.45, 266.60, 266.45, clock.t)
+    step(desk)
+    assert len(mt.orders) == 1
+    assert "not moving" in pair.state and desk.orders_effective() is True
