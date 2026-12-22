@@ -92,3 +92,25 @@ def test_cooldown():
     assert cd.remaining("a", "TCS", 30, 110) == 0      # other stock
     assert cd.remaining("b", "ABB", 30, 110) == 0      # other account
     assert cd.remaining("a", "ABB", 0, 101) == 0       # cool-down off
+
+
+def test_expiry_token_finder(tmp_path):
+    import json
+    from datetime import date
+    from desk.expiry_tokens import front_month, load_futures, months
+    f = tmp_path / "instruments.json"
+    f.write_text(json.dumps({"ts": 1, "instruments": {"NSE-FO": {
+        "58879": {"symbol": "ABB", "trading_symbol": "ABB26DECFUT"},
+        "54753": {"symbol": "ABB", "trading_symbol": "ABB27JANFUT"},
+        "67129": {"symbol": "ABB", "trading_symbol": "ABB27FEBFUT"},
+        "51678": {"symbol": "ABB", "trading_symbol": "ABB26DEC3800PE"},   # option: ignored
+        "1": {"symbol": "XYZ", "trading_symbol": "XYZ26DECFUT"},
+    }}}))
+    table = load_futures(f)
+    assert table["ABB"] == {"DEC26": "58879", "JAN27": "54753", "FEB27": "67129"}
+    assert [m["code"] for m in months(table, "abb")] == ["DEC26", "JAN27", "FEB27"]
+    # Still inside December 2026: the DEC26 contract is the front month
+    assert front_month(table, "ABB", "DEC", date(2026, 12, 22)) == {"code": "DEC26", "token": "58879"}
+    # After December has rolled over, the next December contract is used (none here)
+    assert front_month(table, "ABB", "DEC", date(2027, 1, 5)) is None
+    assert load_futures(tmp_path / "missing.json") == {}

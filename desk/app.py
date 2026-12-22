@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+from datetime import date
+from pathlib import Path
 from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 from urllib.parse import urlparse
@@ -14,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from .config import ROOT, load_settings
 from .engine import Desk, DeskError
+from .expiry_tokens import front_month, load_futures, months
 from .mt_client import MTClient
 from .odin_adapter import normalize_tick
 
@@ -238,6 +241,26 @@ def create_app(desk: Desk | None = None) -> FastAPI:
     @app.get("/api/expiry")
     async def expiry():
         return {"expiry": d.settings.expiry}
+
+    futures_cache: dict = {}
+
+    def futures() -> dict:
+        if "table" not in futures_cache:
+            folder = d.settings.odin_data_dir
+            futures_cache["table"] = load_futures(Path(folder) / "instruments.json") if folder else {}
+        return futures_cache["table"]
+
+    @app.get("/api/expiry-tokens")
+    async def expiry_tokens(symbol: str = ""):
+        """ODIN futures tokens for every expiry month of a symbol, plus the front month
+        (DESK_EXPIRY) that Desk should use today. Read from ODIN's instruments.json."""
+        sym = symbol.strip().upper()
+        if not sym or len(sym) > 40:
+            raise HTTPException(400, "symbol required")
+        table = futures()
+        return {"symbol": sym, "expiry": d.settings.expiry,
+                "front": front_month(table, sym, d.settings.expiry, date.today()),
+                "months": months(table, sym)}
 
     class WatchPatch(BaseModel):
         spread_pct: float | None = None
