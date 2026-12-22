@@ -65,6 +65,14 @@ function showFeedPopup(alert) {
 function render(s) {
   state = s;
   $("clock").textContent = new Date(s.time * 1000).toLocaleTimeString();
+  const odinOn = !!(s.odin && s.odin.connected);
+  const accts = s.accounts || [];
+  const mtOn = accts.filter((a) => a.connected).length;
+  $("chipOdin").textContent = "ODIN " + (odinOn ? "connected" : "not connected");
+  $("chipOdin").className = "chip " + (odinOn ? "ok" : "bad");
+  $("chipMt").textContent = `MT5 ${mtOn}/${accts.length} connected`;
+  $("chipMt").className = "chip " + (accts.length && mtOn === accts.length ? "ok" : mtOn ? "warn" : "bad");
+  $("autoBanner").classList.toggle("hidden", !s.orders_on);
   const badge = $("modeBadge");
   badge.textContent = s.mode === "demo" ? "Demo data" : "Live";
   badge.className = "badge " + s.mode;
@@ -209,6 +217,7 @@ async function setOrders(enabled) {
   catch (e) { alert(e.message); $("ordersSwitch").checked = false; }
 }
 $("ordersBtn").addEventListener("click", () => setOrders(!(state && state.orders_on)));
+$("autoBannerOff").addEventListener("click", () => setOrders(false));
 $("logoutBtn").addEventListener("click", async () => {
   await fetch("/api/logout", { method: "POST" });
   location.href = "/login";

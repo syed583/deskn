@@ -164,3 +164,18 @@ main { padding: 20px 24px 40px; }
 .spacer { flex: 1; }
 @media (max-width: 760px) { .dialog-body.two { grid-template-columns: 1fr; }
   .cards { grid-template-columns: 1fr; } }
+
+/* Status chips and the Auto trading banner */
+.chip { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: #f6f7fa; color: var(--muted); white-space: nowrap; }
+.chip.ok { background: #e3f6ec; color: var(--green); border-color: #a9dfc0; }
+.chip.warn { background: #fff6e0; color: var(--amber); border-color: #f0d9a0; }
+.chip.bad { background: #fdecee; color: var(--red); border-color: #f1b4bc; }
+.auto-banner { display: flex; align-items: center; gap: 14px; justify-content: center;
+  background: var(--red); color: #fff; padding: 9px 16px; font-size: 14px; }
+.auto-banner .btn { background: #fff; color: var(--red); border-color: #fff; padding: 5px 12px; }
+.top-right { flex-wrap: wrap; }
+.top { flex-wrap: wrap; gap: 10px 16px; }
+.top-right { justify-content: flex-end; min-width: 0; }
+.top-right .btn { white-space: nowrap; }
+@media (max-width: 1180px) { .brand-sub { display: none; } }
