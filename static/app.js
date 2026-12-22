@@ -187,11 +187,41 @@ $("odinConnect").addEventListener("click", () => api("POST", "/api/odin/connect"
 $("odinDisconnect").addEventListener("click", () => api("POST", "/api/odin/disconnect").catch((e) => alert(e.message)));
 
 // ---- logs ---------------------------------------------------------------
+// ---- voice alerts (browser speech; works offline, nothing is sent anywhere) ----
+let voiceOn = false, voiceLast = 0;
+function speak(text) {
+  if (!voiceOn || !("speechSynthesis" in window)) return;
+  speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+}
+$("voiceBtn").addEventListener("click", () => {
+  voiceOn = !voiceOn;
+  voiceLast = lastLogId;                       // only speak what happens from now on
+  $("voiceBtn").textContent = "Voice alerts: " + (voiceOn ? "ON" : "OFF");
+  if (voiceOn) speak("Voice alerts on");
+});
+function announce(row) {
+  const m = row.message || "", sym = row.symbol || "";
+  if (row.level === "SIG") {
+    const side = (m.match(/SIGNAL(?: \(orders OFF\))? (BUY|SELL)/) || [])[1];
+    if (!side) return;
+    const off = m.includes("orders OFF");
+    speak(`${side.toLowerCase()} signal, ${sym}${off ? ", auto trading is off, no order sent" : ""}`);
+  } else if (row.level === "OK" && m.includes("ticket")) {
+    const side = (m.match(/^(BUY|SELL)/) || [])[1] || "";
+    speak(`${side.toLowerCase()} order placed, ${sym}`);
+  } else if (row.level === "ERR" && m.includes("failed")) {
+    const side = (m.match(/^(BUY|SELL)/) || [])[1] || "";
+    speak(`${side.toLowerCase()} order failed, ${sym}`);
+  }
+}
+
 async function loadLogs() {
   try {
     const rows = await api("GET", `/api/logs?after=${lastLogId}`);
     if (!rows.length) return;
     lastLogId = rows[rows.length - 1].id;
+    if (voiceOn) rows.filter((r) => r.id > voiceLast).forEach(announce);
+    voiceLast = Math.max(voiceLast, lastLogId);
     logs = logs.concat(rows).slice(-2000);
     renderLogs();
   } catch { /* retry on next state */ }
