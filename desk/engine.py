@@ -172,19 +172,17 @@ class Desk:
 
     # ---- orders switch -------------------------------------------------
     def orders_effective(self) -> bool:
-        if self.mode == "demo":
-            return self.orders_switch
-        return self.settings.orders_enabled and self.orders_switch
+        """Auto trading is on only when the one switch is on. It starts OFF on
+        every Desk start."""
+        return self.orders_switch
 
     def set_orders(self, enabled: bool) -> None:
-        if enabled and self.mode == "live" and not self.settings.orders_enabled:
-            raise DeskError("DESK_ORDERS_ENABLED is false in .env. Set it to true and "
-                            "restart Desk before turning orders on.")
         self.orders_switch = bool(enabled)
-        note = "ON" if self.orders_switch else "OFF"
-        if self.mode == "demo" and self.orders_switch:
-            note += " (demo: fills are simulated, nothing is sent to MT)"
-        self.add_log("WARN" if self.orders_switch else "OK", "", f"Order sending switched {note}")
+        if self.mode == "demo":
+            note = "ON (demo: fills are simulated, nothing is sent to MT)" if self.orders_switch else "OFF"
+        else:
+            note = "ON: real MT5 orders will be sent automatically" if self.orders_switch else "OFF"
+        self.add_log("WARN" if self.orders_switch else "OK", "", f"Auto trading {note}")
 
     def set_interval(self, ms: int) -> None:
         self.interval_ms = int(min(5000, max(250, ms)))
@@ -556,7 +554,7 @@ class Desk:
         return {
             "mode": self.mode, "time": now, "interval_ms": self.interval_ms,
             "orders_on": self.orders_effective(),
-            "orders_allowed": self.mode == "demo" or self.settings.orders_enabled,
+            "orders_allowed": True,
             "odin": {"connected": self.odin_connected, "note": self.odin_note,
                      "symbols": len(self.odin_symbols())},
             "accounts": [a.public() for a in self.accounts.values()],

@@ -60,14 +60,12 @@ function render(s) {
   badge.textContent = s.mode === "demo" ? "Demo data" : "Live";
   badge.className = "badge " + s.mode;
   const ob = $("ordersBtn");
-  ob.textContent = "Orders: " + (s.orders_on ? "ON" : "OFF");
+  ob.textContent = "Auto trading: " + (s.orders_on ? "ON" : "OFF");
   ob.className = "btn " + (s.orders_on ? "on" : "off");
   $("ordersSwitch").checked = s.orders_on;
   $("ordersHelp").textContent = s.mode === "demo"
     ? "Demo mode: when ON, fills are simulated. Nothing is sent to MT5."
-    : s.orders_allowed
-      ? "When ON, signals send real MT5 orders. OFF at every start."
-      : "Locked OFF: DESK_ORDERS_ENABLED is false in .env. Signals are logged only.";
+    : "When ON, every signal sends a real MT5 order automatically. Starts OFF on every Desk start.";
   $("odinInfo").textContent = `NSE Futures · ODIN · ${s.odin.connected ? "Connected" : "Not connected"}`
     + ` · ${s.mode === "demo" ? "Demo tick feed" : "Live tick feed"} · ${s.odin.symbols} symbols`;
   $("odinConnect").textContent = s.odin.connected ? "Connected" : "Connect";
@@ -176,7 +174,8 @@ $("search").addEventListener("input", () => state && renderCards(state.pairs));
 // ---- orders switch ------------------------------------------------------
 async function setOrders(enabled) {
   if (enabled && state && state.mode === "live" &&
-      !confirm("Turn order sending ON? Signals will send real MT5 orders.")) {
+      !confirm("Turn AUTO TRADING ON?\n\nFrom now on, every signal sends a real MT5 order automatically, "
+               + "on the connected accounts, with the quantity set on each card.")) {
     $("ordersSwitch").checked = false; return;
   }
   try { await api("POST", "/api/orders", { enabled }); }

@@ -77,16 +77,21 @@ def test_orders_off_logs_signal_and_makes_no_mt_call():
     assert len(sig) == 1 and sig[0].startswith("SIGNAL (orders OFF) SELL")
 
 
-def test_env_gate_false_blocks_switch_and_orders():
+def test_switch_off_means_no_orders_even_with_signal():
     desk, mt, clock, _ = live_desk(orders_enabled=False)
-    try:
-        desk.set_orders(True)
-        raise AssertionError("switch should be refused")
-    except Exception as exc:
-        assert "DESK_ORDERS_ENABLED" in str(exc)
     feed(desk, clock)
     step(desk)
     assert mt.orders == [] and not desk.orders_effective()
+
+
+def test_single_switch_turns_on_live_trading_and_starts_off():
+    desk, mt, clock, _ = live_desk()
+    assert not desk.orders_effective()             # OFF on every start
+    desk.set_orders(True)
+    assert desk.orders_effective()
+    feed(desk, clock)
+    step(desk)
+    assert len(mt.orders) == 1                     # the one switch sends the order
 
 
 def test_orders_on_sends_sell_with_quantity_as_is():

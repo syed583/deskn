@@ -28,7 +28,7 @@ the Windows variable `DESK_ENV_FILE` to its full path.
 | --- | --- |
 | `DESK_MODE` | `demo` (default) or `live` |
 | `DESK_PORT` | Web port, default 8765 |
-| `DESK_ORDERS_ENABLED` | Master gate for real orders. Default `false` |
+| `DESK_ORDERS_ENABLED` | Not used for trading. The Auto trading button is the only switch |
 | `MT_BASE_URL` | MT API address, default `https://mt5full3.mtapi.io` |
 | `MT_API_KEY` | Sent in the `ApiKey` header when set |
 | `MT_LOGIN`, `MT_PASSWORD`, `MT_SERVER` | MT5 account. `MT_SERVER` is the server name, or `host:port` |
@@ -60,9 +60,9 @@ equity and one quote, then disconnects. It cannot send orders.
    itself; add more under **Manage MT5 Accounts**. Passwords typed there are
    used for the connect call and then dropped, so those accounts must be
    added again after a restart.
-4. Orders need two things: `DESK_ORDERS_ENABLED=true` in `.env` **and** the
-   **Orders** switch turned ON in the app. The switch is OFF at every start.
-   Investor accounts never receive orders.
+4. Trading: the one control is the **Auto trading** button in the header. Click
+   it and confirm; from then on every signal sends a real MT5 order automatically.
+   It starts OFF on every Desk start. Investor accounts never receive orders.
 
 ## ODIN feed
 
@@ -88,7 +88,7 @@ For each card: ODIN bid/ask = ob/oa, MT bid/ask = mb/ma, mid = (ob + oa) / 2.
   With cool-down off, a signal that stays true sends an order on every poll.
 - No automatic exit and no position cap. Quantity is sent as-is.
 - Quotes older than 5 seconds give no signal.
-- Orders OFF: the log shows `SIGNAL (orders OFF)` and no MT call is made.
+- Auto trading OFF: the log shows `SIGNAL (orders OFF)` and no MT call is made.
 - BID DIFF = MT bid - ODIN bid. ASK DIFF = MT ask - ODIN ask.
 
 ## MT API notes (Swagger v2026.12.20)
