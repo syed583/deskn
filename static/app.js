@@ -44,7 +44,8 @@ document.querySelectorAll("[data-close]").forEach((b) =>
 // ---- live state ---------------------------------------------------------
 function connect() {
   let ws;
-  try { ws = new WebSocket(`ws://${location.host}/ws`); } catch { return poll(); }
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  try { ws = new WebSocket(`${scheme}://${location.host}/ws`); } catch { return poll(); }
   ws.onmessage = (ev) => render(JSON.parse(ev.data));
   ws.onclose = () => setTimeout(connect, 1500);
   ws.onerror = () => ws.close();

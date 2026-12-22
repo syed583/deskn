@@ -49,7 +49,7 @@ def _local(host_header: str | None) -> bool:
 
 
 COOKIE = "desk_session"
-PUBLIC_PATHS = {"/login", "/api/login", "/api/logout"}
+PUBLIC_PATHS = {"/login", "/api/login", "/api/logout", "/api/health"}
 
 
 def _hostname(header: str | None) -> str:
@@ -125,6 +125,10 @@ def create_app(desk: Desk | None = None, settings: Settings | None = None) -> Fa
         if forwarded and request.client and request.client.host in LOCAL_HOSTS:
             return forwarded.split(",")[0].strip()
         return request.client.host if request.client else "unknown"
+
+    @app.get("/api/health")
+    async def health():
+        return {"ok": True, "mode": d.mode, "odin_connected": d.odin_connected}
 
     @app.get("/login")
     async def login_page():
