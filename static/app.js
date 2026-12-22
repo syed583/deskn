@@ -208,6 +208,10 @@ async function setOrders(enabled) {
   catch (e) { alert(e.message); $("ordersSwitch").checked = false; }
 }
 $("ordersBtn").addEventListener("click", () => setOrders(!(state && state.orders_on)));
+$("logoutBtn").addEventListener("click", async () => {
+  await fetch("/api/logout", { method: "POST" });
+  location.href = "/login";
+});
 $("ordersSwitch").addEventListener("change", (e) => setOrders(e.target.checked));
 $("odinConnect").addEventListener("click", () => api("POST", "/api/odin/connect").catch((e) => alert(e.message)));
 $("odinDisconnect").addEventListener("click", () => api("POST", "/api/odin/disconnect").catch((e) => alert(e.message)));

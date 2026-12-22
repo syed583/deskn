@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Desk - Log in</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f7f9fc;
+         font-family: "Segoe UI", system-ui, sans-serif; color: #1c2335; }
+  form { background: #fff; border: 1px solid #dde3ee; border-radius: 10px; padding: 28px 26px;
+         width: min(340px, 90vw); box-shadow: 0 2px 10px #1c23350d; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 18px; color: #6b7690; font-size: 13px; }
+  label { display: block; font-size: 12px; color: #6b7690; margin: 12px 0 4px; }
+  input { width: 100%; box-sizing: border-box; padding: 9px 10px; border: 1px solid #c9d1e0;
+          border-radius: 6px; font-size: 14px; }
+  button { margin-top: 18px; width: 100%; padding: 10px; border: 0; border-radius: 6px;
+           background: #2f5fd0; color: #fff; font-size: 15px; cursor: pointer; }
+  #err { color: #b42318; font-size: 13px; min-height: 18px; margin-top: 12px; }
+</style>
+</head>
+<body>
+<form id="loginForm" autocomplete="on">
+  <h1>Desk</h1>
+  <p class="sub">Sign in to continue</p>
+  <label for="user">User name</label>
+  <input id="user" name="username" autocomplete="username" required maxlength="100">
+  <label for="pass">Password</label>
+  <input id="pass" name="password" type="password" autocomplete="current-password" required maxlength="500">
+  <button type="submit">Log in</button>
+  <div id="err" role="alert"></div>
+</form>
+<script>
+document.getElementById("loginForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const err = document.getElementById("err");
+  const pass = document.getElementById("pass");
+  err.textContent = "";
+  try {
+    const r = await fetch("/api/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ user: document.getElementById("user").value, password: pass.value }),
+    });
+    pass.value = "";
+    if (r.ok) { location.href = "/"; return; }
+    const body = await r.json().catch(() => ({}));
+    err.textContent = body.detail || "Log in failed";
+  } catch (e) {
+    err.textContent = "Could not reach Desk. Try again.";
+  }
+});
+</script>
+</body>
+</html>

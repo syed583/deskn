@@ -8,13 +8,16 @@ from contextlib import asynccontextmanager
 from logging.handlers import RotatingFileHandler
 from urllib.parse import urlparse
 
+import hmac
+
 from fastapi.exceptions import RequestValidationError
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .config import ROOT, load_settings
+from .auth import SESSION_SECONDS, LoginGuard, Sessions, verify_password
+from .config import ROOT, Settings, load_settings
 from .engine import Desk, DeskError
 from .expiry_tokens import front_month, load_futures, months
 from .mt_client import MTClient
@@ -45,9 +48,28 @@ def _local(host_header: str | None) -> bool:
     return host in LOCAL_HOSTS or f"[{host}]" in LOCAL_HOSTS
 
 
-def create_app(desk: Desk | None = None) -> FastAPI:
-    settings = load_settings()
+COOKIE = "desk_session"
+PUBLIC_PATHS = {"/login", "/api/login", "/api/logout"}
+
+
+def _hostname(header: str | None) -> str:
+    if not header:
+        return ""
+    return (urlparse("//" + header.strip()).hostname or "").lower()
+
+
+class LoginIn(BaseModel):
+    user: str = Field(max_length=100)
+    password: str = Field(max_length=500)
+
+
+def create_app(desk: Desk | None = None, settings: Settings | None = None) -> FastAPI:
+    settings = settings or (desk.settings if desk is not None else load_settings())
     own_desk = desk is None
+    allowed = LOCAL_HOSTS | set(settings.allowed_hosts)
+    auth_on = bool(settings.login_user and settings.login_hash)
+    sessions = Sessions()
+    guard = LoginGuard()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -76,14 +98,62 @@ def create_app(desk: Desk | None = None) -> FastAPI:
     d = desk
 
     @app.middleware("http")
-    async def local_only(request: Request, call_next):
-        # Refuse other sites' pages (and DNS rebinding) reaching the local API.
+    async def gate(request: Request, call_next):
+        # Refuse other sites' pages (and DNS rebinding): only known web addresses get in.
+        host = _hostname(request.headers.get("host"))
         origin = request.headers.get("origin")
-        if not _local(request.headers.get("host")) or (
-                origin and (urlparse(origin).hostname or "") not in LOCAL_HOSTS):
+        if host not in allowed or (origin and (urlparse(origin).hostname or "") not in allowed):
             return JSONResponse({"detail": "local access only"}, status_code=403)
+        path = request.url.path
+        if auth_on and not _is_public(path, host) and not sessions.valid(request.cookies.get(COOKIE)):
+            if path.startswith("/api/"):
+                return JSONResponse({"detail": "log in first"}, status_code=401)
+            return RedirectResponse("/login", status_code=303)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def _is_public(path: str, host: str) -> bool:
+        if path in PUBLIC_PATHS or path.startswith("/static/"):
+            return True
+        # ODIN posts ticks from this PC only.
+        return path == "/api/odin/tick" and host in LOCAL_HOSTS
+
+    def _client_ip(request: Request) -> str:
+        # Behind the local HTTPS proxy every request comes from 127.0.0.1; the proxy adds the real address.
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded and request.client and request.client.host in LOCAL_HOSTS:
+            return forwarded.split(",")[0].strip()
+        return request.client.host if request.client else "unknown"
+
+    @app.get("/login")
+    async def login_page():
+        return FileResponse(STATIC / "login.html")
+
+    @app.post("/api/login")
+    async def login(request: Request, body: LoginIn):
+        if not auth_on:
+            return JSONResponse({"ok": True})
+        address = _client_ip(request)
+        wait = guard.wait_seconds(address)
+        if wait:
+            return JSONResponse({"detail": f"Too many wrong tries. Wait {wait} seconds."}, status_code=429)
+        ok = verify_password(body.password, settings.login_hash) and hmac.compare_digest(
+            body.user.encode("utf-8"), settings.login_user.encode("utf-8"))
+        if not ok:
+            guard.failed(address)
+            return JSONResponse({"detail": "Wrong user name or password"}, status_code=401)
+        guard.succeeded(address)
+        response = JSONResponse({"ok": True})
+        response.set_cookie(COOKIE, sessions.create(), max_age=SESSION_SECONDS, httponly=True,
+                            samesite="strict", secure=settings.secure_cookies, path="/")
+        return response
+
+    @app.post("/api/logout")
+    async def logout(request: Request):
+        sessions.revoke(request.cookies.get(COOKIE))
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(COOKIE, path="/")
         return response
 
     @app.exception_handler(RequestValidationError)
@@ -109,8 +179,11 @@ def create_app(desk: Desk | None = None) -> FastAPI:
     @app.websocket("/ws")
     async def ws(sock: WebSocket):
         origin = sock.headers.get("origin")
-        if not _local(sock.headers.get("host")) or (
-                origin and (urlparse(origin).hostname or "") not in LOCAL_HOSTS):
+        if _hostname(sock.headers.get("host")) not in allowed or (
+                origin and (urlparse(origin).hostname or "") not in allowed):
+            await sock.close(code=1008)
+            return
+        if auth_on and not sessions.valid(sock.cookies.get(COOKIE)):
             await sock.close(code=1008)
             return
         await sock.accept()

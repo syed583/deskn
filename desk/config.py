@@ -62,6 +62,10 @@ class Settings:
     odin_data_dir: str = ""                 # read-only; config.json token map
     orders_enabled: bool = False            # master gate for LIVE order sending
     expiry: str = "DEC"                     # front-month token on MT5 symbols (DESK_EXPIRY)
+    allowed_hosts: tuple = ()               # extra web addresses, e.g. deskn.in (DESK_ALLOWED_HOSTS)
+    login_user: str = ""                    # DESK_LOGIN_USER: needed for any internet access
+    login_hash: str = ""                    # DESK_LOGIN_HASH: hash only, never the password
+    secure_cookies: bool = False            # DESK_SECURE_COOKIES=true behind HTTPS
     env_file: str = ""
 
     def __repr__(self) -> str:              # never print secrets by accident
@@ -84,6 +88,10 @@ class Settings:
             "ODIN_DATA_DIR": "set" if self.odin_data_dir else "(not set)",
             "DESK_ORDERS_ENABLED": "true" if self.orders_enabled else "false",
             "DESK_EXPIRY": self.expiry,
+            "DESK_ALLOWED_HOSTS": ", ".join(self.allowed_hosts) or "(local only)",
+            "DESK_LOGIN_USER": mask(self.login_user),
+            "DESK_LOGIN_HASH": is_set(self.login_hash),
+            "DESK_SECURE_COOKIES": "true" if self.secure_cookies else "false",
         }
 
 
@@ -116,5 +124,9 @@ def load_settings(path: Path | None = None, environ: dict | None = None) -> Sett
         odin_data_dir=g("ODIN_DATA_DIR"),
         orders_enabled=_bool(values.get("DESK_ORDERS_ENABLED")),
         expiry=(g("DESK_EXPIRY", "DEC") or "DEC").upper(),
+        allowed_hosts=tuple(h.strip().lower() for h in g("DESK_ALLOWED_HOSTS").split(",") if h.strip()),
+        login_user=g("DESK_LOGIN_USER"),
+        login_hash=g("DESK_LOGIN_HASH"),
+        secure_cookies=_bool(values.get("DESK_SECURE_COOKIES")),
         env_file=str(path) if found else "",
     )
