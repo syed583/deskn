@@ -225,6 +225,12 @@ $("logoutBtn").addEventListener("click", async () => {
 $("ordersSwitch").addEventListener("change", (e) => setOrders(e.target.checked));
 $("odinConnect").addEventListener("click", () => api("POST", "/api/odin/connect").catch((e) => alert(e.message)));
 $("odinDisconnect").addEventListener("click", () => api("POST", "/api/odin/disconnect").catch((e) => alert(e.message)));
+$("odinReconnect").addEventListener("click", async () => {
+  try {
+    await api("POST", "/api/odin/disconnect");
+    await api("POST", "/api/odin/connect");
+  } catch (e) { alert("ODIN reconnect failed: " + e.message); }
+});
 
 // ---- logs ---------------------------------------------------------------
 // ---- voice alerts (browser speech; works offline, nothing is sent anywhere) ----
