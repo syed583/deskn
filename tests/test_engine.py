@@ -389,10 +389,10 @@ def test_frozen_odin_price_gives_no_trade_for_that_card():
     feed(desk, clock)
     step(desk)
     assert len(mt.orders) == 1
-    clock.t += 6                                  # ticks keep coming, price does not move
+    clock.t += 11                                 # ticks keep coming, price does not move
     desk.on_odin_tick({"symbol": "MANAPPURAM", "bid": 265.40, "ask": 265.45, "ltp": 265.42})
     desk.mt_quotes[("a1", "MANAPPURAMDEC")] = Quote(266.45, 266.60, 266.45, clock.t)
     step(desk)
     assert len(mt.orders) == 1
     assert desk.orders_effective() is False and desk.feed_state == "frozen"
-    assert "not moved" in desk.alert["text"] and "all cards" in desk.alert["text"]
+    assert "feed not coming" in desk.alert["text"] and "all cards" in desk.alert["text"]

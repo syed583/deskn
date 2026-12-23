@@ -21,7 +21,7 @@ from .simulator import DEMO_SYMBOLS, Simulator, demo_mt_symbols
 log = logging.getLogger("desk")
 STALE_SECONDS = 5.0
 FEED_SILENCE_SECONDS = 5.0    # no ODIN tick at all for this long = feed lost
-PRICE_FREEZE_SECONDS = 5.0    # one card's ODIN price unchanged this long = no trade on it
+PRICE_FREEZE_SECONDS = 10.0   # a watched stock's ODIN price unchanged this long = feed not coming for it
 STATE_FILE = ROOT / "data" / "desk_state.json"
 
 
@@ -249,9 +249,9 @@ class Desk:
             if now - self.odin_moved.get(p.odin_symbol, now) > PRICE_FREEZE_SECONDS:
                 self.orders_switch = False
                 self.feed_state = "frozen"
-                self._alert("error", f"ODIN price for {p.odin_symbol} has not moved for "
+                self._alert("error", f"ODIN feed not coming for {p.odin_symbol}: no new price for "
                             f"{PRICE_FREEZE_SECONDS:g} s. Auto trading turned OFF for all cards. "
-                            "Press Auto trading to turn it ON again.")
+                            "Press Auto trading to turn it ON again once prices are moving.")
                 return
 
     def _feed_watchdog(self, now: float) -> None:
