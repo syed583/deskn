@@ -394,5 +394,5 @@ def test_frozen_odin_price_gives_no_trade_for_that_card():
     desk.mt_quotes[("a1", "MANAPPURAMDEC")] = Quote(266.45, 266.60, 266.45, clock.t)
     step(desk)
     assert len(mt.orders) == 1
-    assert desk.orders_effective() is False and desk.feed_state == "frozen"
-    assert "feed not coming" in desk.alert["text"] and "all cards" in desk.alert["text"]
+    assert desk.orders_effective() is True and desk.feed_state == ""
+    assert "feed not coming" in pair.state

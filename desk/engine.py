@@ -238,7 +238,7 @@ class Desk:
         self._alert("ok", "ODIN feed is back. Auto trading is still OFF. "
                     "Press Auto trading to turn it ON again.")
 
-    def _freeze_watchdog(self, now: float) -> None:
+    def _unused_freeze_watchdog(self, now: float) -> None:
         """Any watched stock whose ODIN price has not moved for 5 s turns Auto trading OFF for all cards."""
         if not self.orders_switch:
             return
@@ -504,7 +504,6 @@ class Desk:
         now = self.now()
         await self._refresh_quotes(now)
         self._feed_watchdog(now)
-        self._freeze_watchdog(now)
         jobs = [job for job in (self._evaluate(p, now) for p in list(self.pairs.values())) if job]
         # Several symbols can fire at once: all of them are traded.
         if wait_orders:
@@ -559,6 +558,14 @@ class Desk:
             return None
         if not oq or not mq:
             p.state, p.sig_on = "waiting for quotes", False
+            return None
+        if now - self.odin_moved.get(p.odin_symbol, now) > PRICE_FREEZE_SECONDS:
+            # Only this card waits. Auto trading and the other cards are not affected.
+            p.state, p.sig_on = (f"ODIN feed not coming for {p.odin_symbol}: "
+                                 f"no new price for {PRICE_FREEZE_SECONDS:g} s"), False
+            self._warn_once(f"frozen-{p.odin_symbol}", p.odin_symbol,
+                            f"ODIN feed not coming for {p.odin_symbol}: no trade on this card",
+                            every=300.0)
             return None
         if now - oq.ts > STALE_SECONDS or now - mq.ts > STALE_SECONDS:
             p.state, p.sig_on = "stale quote: no signal", False
