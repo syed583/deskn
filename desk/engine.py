@@ -238,21 +238,21 @@ class Desk:
         self._alert("ok", "ODIN feed is back. Auto trading is still OFF. "
                     "Press Auto trading to turn it ON again.")
 
-    def _unused_freeze_watchdog(self, now: float) -> None:
-        """Any watched stock whose ODIN price has not moved for 5 s turns Auto trading OFF for all cards."""
+    def _market_quiet_watchdog(self, now: float) -> None:
+        """Auto trading turns OFF only when EVERY watched stock's ODIN price has been
+        still for PRICE_FREEZE_SECONDS (ODIN or the market has stopped). One quiet
+        stock only blocks its own card; see _evaluate."""
         if not self.orders_switch:
             return
-        for p in self.pairs.values():
-            acct = self.accounts.get(p.account_id)
-            if not acct or not acct.connected or p.odin_symbol not in self.odin_quotes:
-                continue
-            if now - self.odin_moved.get(p.odin_symbol, now) > PRICE_FREEZE_SECONDS:
-                self.orders_switch = False
-                self.feed_state = "frozen"
-                self._alert("error", f"ODIN feed not coming for {p.odin_symbol}: no new price for "
-                            f"{PRICE_FREEZE_SECONDS:g} s. Auto trading turned OFF for all cards. "
-                            "Press Auto trading to turn it ON again once prices are moving.")
-                return
+        syms = {p.odin_symbol for p in self.pairs.values() if p.odin_symbol in self.odin_quotes}
+        if not syms:
+            return
+        if all(now - self.odin_moved.get(s, now) > PRICE_FREEZE_SECONDS for s in syms):
+            self.orders_switch = False
+            self.feed_state = "quiet"
+            self._alert("error", f"No ODIN price has moved for {PRICE_FREEZE_SECONDS:g} s on any "
+                        "watched stock. ODIN or the market may be closed. Auto trading turned OFF. "
+                        "Press Auto trading to turn it ON again once prices are moving.")
 
     def _feed_watchdog(self, now: float) -> None:
         if not self.orders_switch:
@@ -504,6 +504,7 @@ class Desk:
         now = self.now()
         await self._refresh_quotes(now)
         self._feed_watchdog(now)
+        self._market_quiet_watchdog(now)
         jobs = [job for job in (self._evaluate(p, now) for p in list(self.pairs.values())) if job]
         # Several symbols can fire at once: all of them are traded.
         if wait_orders:

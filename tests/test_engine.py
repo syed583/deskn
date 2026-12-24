@@ -383,16 +383,30 @@ def test_cannot_turn_auto_trading_on_without_feed():
     assert desk.orders_effective() is False
 
 
-def test_frozen_odin_price_gives_no_trade_for_that_card():
+def test_frozen_odin_price_blocks_only_that_card():
+    desk, mt, clock, pair = live_desk()
+    other = desk.add_pairs(["ABB"], "a1", "ABBDEC")[0][0]
+    desk.set_orders(True)
+    feed(desk, clock)                             # MANAPPURAM quotes
+    desk.on_odin_tick({"symbol": "ABB", "bid": 7485.0, "ask": 7486.0, "ltp": 7485.5})
+    desk.mt_quotes[("a1", "ABBDEC")] = Quote(7470.0, 7471.0, 7470.0, clock.t)
+    step(desk)
+    clock.t += 11                                 # ABB keeps moving, MANAPPURAM does not
+    desk.on_odin_tick({"symbol": "ABB", "bid": 7486.0, "ask": 7487.0, "ltp": 7486.5})
+    desk.mt_quotes[("a1", "ABBDEC")] = Quote(7471.0, 7472.0, 7471.0, clock.t)
+    step(desk)
+    assert desk.orders_effective() is True and desk.feed_state == ""
+    assert "feed not coming" in pair.state
+    assert "feed not coming" not in other.state
+
+
+def test_all_prices_still_turns_auto_trading_off():
     desk, mt, clock, pair = live_desk()
     desk.set_orders(True)
     feed(desk, clock)
     step(desk)
-    assert len(mt.orders) == 1
-    clock.t += 11                                 # ticks keep coming, price does not move
+    clock.t += 11                                 # ticks keep coming, nothing moves on any stock
     desk.on_odin_tick({"symbol": "MANAPPURAM", "bid": 265.40, "ask": 265.45, "ltp": 265.42})
-    desk.mt_quotes[("a1", "MANAPPURAMDEC")] = Quote(266.45, 266.60, 266.45, clock.t)
     step(desk)
-    assert len(mt.orders) == 1
-    assert desk.orders_effective() is True and desk.feed_state == ""
-    assert "feed not coming" in pair.state
+    assert desk.orders_effective() is False and desk.feed_state == "quiet"
+    assert "No ODIN price has moved" in desk.alert["text"]
