@@ -20,7 +20,7 @@ from .simulator import DEMO_SYMBOLS, Simulator, demo_mt_symbols
 
 log = logging.getLogger("desk")
 STALE_SECONDS = 5.0
-FEED_SILENCE_SECONDS = 5.0    # no ODIN tick at all for this long = feed lost
+FEED_SILENCE_SECONDS = 10.0   # no ODIN tick at all for this long = feed lost
 PRICE_FREEZE_SECONDS = 10.0   # a watched stock's ODIN price unchanged this long = feed not coming for it
 STATE_FILE = ROOT / "data" / "desk_state.json"
 

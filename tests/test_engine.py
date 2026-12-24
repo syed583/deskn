@@ -336,7 +336,7 @@ def test_feed_silence_turns_auto_trading_off_and_alerts():
     desk, mt, clock, _ = live_desk()
     desk.set_orders(True)
     feed(desk, clock)
-    clock.t += 6                                  # no ODIN tick for 6 s
+    clock.t += 11                                 # no ODIN tick for 11 s
     step(desk)
     assert desk.orders_effective() is False
     assert desk.feed_state == "lost"
