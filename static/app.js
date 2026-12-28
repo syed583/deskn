@@ -323,19 +323,46 @@ $("intervalSave").addEventListener("click", async () => {
 });
 
 // ---- Add Stock modal ----------------------------------------------------
-let odinSymbols = [], mtSymbols = [], odinPicked = new Set(), mtPicked = "";
+let odinSymbols = [], mtSymbols = [], odinPicked = new Set(), mtPicked = "", focusOdin = null;
+const MONTH_RE = "(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)";
+// MT5 contracts for one ODIN stock, e.g. ABB-JAN, ABB-DEC or ABBJAN.
+function contractsFor(sym) {
+  const base = sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp("^" + base + "[-_ ]?" + MONTH_RE + "\\d{0,2}$", "i");
+  return mtSymbols.filter((m) => re.test(m));
+}
+function defaultContract(sym) {
+  const list = contractsFor(sym);
+  return list.find((m) => m.toUpperCase().includes(expiryCode)) || "";
+}
+function focusSymbol(sym) {
+  focusOdin = sym; odinPicked.add(sym); mtPicked = defaultContract(sym);
+  drawOdin(); drawMt();
+}
 function drawOdin() {
   const f = $("odinSearch").value.trim().toUpperCase();
   const rows = odinSymbols.filter((s) => s.includes(f)).slice(0, 400);
   $("odinList").replaceChildren(...rows.map((s) => {
     const box = h("input", { type: "checkbox" });
     box.checked = odinPicked.has(s);
-    const row = h("label", { class: "item" }, box, h("span", { text: s }));
-    box.addEventListener("change", () => { box.checked ? odinPicked.add(s) : odinPicked.delete(s); });
-    return row;
+    box.addEventListener("change", () => { box.checked ? odinPicked.add(s) : odinPicked.delete(s); drawMt(); });
+    const name = h("span", { text: s, onclick: () => focusSymbol(s) });
+    return h("div", { class: "item" + (s === focusOdin ? " sel" : "") }, box, name);
   }));
 }
 function drawMt() {
+  if (focusOdin) {
+    // One ODIN stock is clicked: show its MT5 contracts and the match.
+    const list = contractsFor(focusOdin);
+    $("mtExpiry").closest("label").style.display = "none";
+    $("mtList").replaceChildren(...list.map((s) =>
+      h("div", { class: "item" + (s === mtPicked ? " sel" : ""), text: s,
+                 onclick: () => { mtPicked = s; drawMt(); } })));
+    if (!list.length) $("mtList").replaceChildren(h("div", { class: "empty", text: `No ${focusOdin} contract on this account` }));
+    $("mtHint").textContent = `ODIN ${focusOdin} vs MTAPI ${mtPicked || "(pick one)"}`;
+    return;
+  }
+  $("mtExpiry").closest("label").style.display = "";
   const f = $("mtSearch").value.trim().toUpperCase();
   const onlyExpiry = $("mtExpiry").checked;
   const rows = mtSymbols
@@ -356,10 +383,11 @@ async function loadMtSymbols() {
   if (!id) return;
   try { mtSymbols = await api("GET", `/api/accounts/${encodeURIComponent(id)}/symbols`); }
   catch (e) { $("addMsg").textContent = e.message; }
+  if (focusOdin) mtPicked = defaultContract(focusOdin);
   drawMt();
 }
 $("addStockBtn").addEventListener("click", async () => {
-  $("addMsg").textContent = ""; odinPicked = new Set(); $("odinAll").checked = false;
+  $("addMsg").textContent = ""; odinPicked = new Set(); $("odinAll").checked = false; focusOdin = null;
   $("odinSearch").value = ""; $("mtSearch").value = "";
   $("addModal").classList.remove("hidden");
   expiryCode = (await api("GET", "/api/expiry").catch(() => ({ expiry: "DEC" }))).expiry;
@@ -376,7 +404,7 @@ $("mtSearch").addEventListener("input", drawMt);
 $("mtExpiry").addEventListener("change", drawMt);
 $("mtAccount").addEventListener("change", loadMtSymbols);
 $("odinAll").addEventListener("change", (e) => {
-  odinPicked = new Set(e.target.checked ? odinSymbols : []); drawOdin();
+  odinPicked = new Set(e.target.checked ? odinSymbols : []); focusOdin = null; drawOdin(); drawMt();
 });
 $("addConfirm").addEventListener("click", async () => {
   const picks = [...odinPicked];
