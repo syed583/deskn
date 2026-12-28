@@ -323,7 +323,7 @@ $("intervalSave").addEventListener("click", async () => {
 });
 
 // ---- Add Stock modal ----------------------------------------------------
-let odinSymbols = [], mtSymbols = [], odinPicked = new Set(), mtPicked = "", focusOdin = null;
+let odinSymbols = [], mtSymbols = [], odinPicked = new Set(), mtPicked = "", focusOdin = null, odinMonths = {};
 const MONTH_RE = "(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)";
 // MT5 contracts for one ODIN stock, e.g. ABB-JAN, ABB-DEC or ABBJAN.
 function contractsFor(sym) {
@@ -347,7 +347,12 @@ function drawOdin() {
     box.checked = odinPicked.has(s);
     box.addEventListener("change", () => { box.checked ? odinPicked.add(s) : odinPicked.delete(s); drawMt(); });
     const name = h("span", { text: s, onclick: () => focusSymbol(s) });
-    return h("div", { class: "item" + (s === focusOdin ? " sel" : "") }, box, name);
+    const code = odinMonths[s] || "";
+    const ok = code.slice(0, 3) === expiryCode;
+    const tag = code ? h("span", { class: "chip " + (ok ? "ok" : "warn"), text: code,
+                                   title: ok ? "Matches the expiry Desk uses" : "Different from the expiry Desk uses (" + expiryCode + ")" })
+                     : h("span", { class: "chip", text: "no futures" });
+    return h("div", { class: "item" + (s === focusOdin ? " sel" : "") }, box, name, tag);
   }));
 }
 function drawMt() {
@@ -392,6 +397,7 @@ $("addStockBtn").addEventListener("click", async () => {
   $("addModal").classList.remove("hidden");
   expiryCode = (await api("GET", "/api/expiry").catch(() => ({ expiry: "DEC" }))).expiry;
   odinSymbols = await api("GET", "/api/odin/symbols").catch(() => []);
+  odinMonths = await api("GET", "/api/odin/symbol-months").catch(() => ({}));
   $("odinCount").textContent = `ODIN — pick first (${odinSymbols.length} symbols)`;
   $("odinAllLabel").textContent = `Select all (${odinSymbols.length})`;
   drawOdin();

@@ -258,6 +258,19 @@ def create_app(desk: Desk | None = None, settings: Settings | None = None) -> Fa
     async def odin_symbols():
         return d.odin_symbols()
 
+    @app.get("/api/odin/symbol-months")
+    async def odin_symbol_months():
+        """Which expiry each watched ODIN symbol's token in config.json belongs to,
+        e.g. {"ABB": "DEC26"}. Symbols whose token is not a futures token are left out."""
+        table = futures()
+        out: dict[str, str] = {}
+        for sym, tok in (getattr(d, "token_map", {}) or {}).items():
+            for code, t in table.get(sym, {}).items():
+                if t == str(tok):
+                    out[sym] = code
+                    break
+        return out
+
     @app.post("/api/odin/tick")
     async def odin_tick(request: Request):
         """Webhook target for OdinServer (ticks pushed as JSON)."""

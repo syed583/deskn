@@ -179,3 +179,6 @@ main { padding: 20px 24px 40px; }
 .top-right { justify-content: flex-end; min-width: 0; }
 .top-right .btn { white-space: nowrap; }
 @media (max-width: 1180px) { .brand-sub { display: none; } }
+
+.list .item > span:first-of-type { flex: 1; }
+.list .item .chip { margin-left: auto; font-size: 11px; padding: 2px 8px; }
