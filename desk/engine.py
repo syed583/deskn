@@ -14,7 +14,8 @@ from typing import Callable
 from . import rules
 from .config import ROOT, Settings
 from .mt_client import MTClient, MTError, fill_confirmed
-from .matching import match_all
+from .expiry_tokens import load_futures
+from .matching import expiry_symbol, match_all, mt_month
 from .odin_adapter import OdinTcpAdapter, load_token_map
 from .simulator import DEMO_SYMBOLS, Simulator, demo_mt_symbols
 
@@ -128,6 +129,7 @@ class Desk:
         elif settings.odin_data_dir:
             self.token_map = load_token_map(settings.odin_data_dir)
         self._load_state()
+        self.expiry_check(log=True)
 
     # ---- log -----------------------------------------------------------
     def add_log(self, level: str, symbol: str, message: str) -> None:
@@ -328,10 +330,14 @@ class Desk:
                                f"{' via SOCKS5 proxy ' + acct.proxy['host'] if acct.proxy else ''}")
         return acct
 
-    async def remove_account(self, account_id: str) -> None:
+    async def remove_account(self, account_id: str) -> dict:
         acct = self.accounts.pop(account_id, None)
         if not acct:
             raise DeskError("Unknown account.")
+        cards = [p for p in self.pairs.values() if p.account_id == account_id]
+        stocks = len({p.odin_symbol for p in cards})
+        for p in cards:
+            del self.pairs[p.id]
         if self.mode == "live" and acct.token:
             try:
                 await self.mt.disconnect(acct.token)
@@ -339,7 +345,11 @@ class Desk:
                 pass
         for key in [k for k in self.mt_quotes if k[0] == account_id]:
             del self.mt_quotes[key]
-        self.add_log("OK", "", f"MT5 account disconnected: {acct.name}")
+        self.save_state()
+        self._resubscribe()
+        self.add_log("OK", "", f"MT5 account disconnected: {acct.name}. "
+                     f"Removed {stocks} stock(s) and {len(cards)} card(s).")
+        return {"stocks": stocks, "cards": len(cards)}
 
     def set_cooldown(self, account_id: str, seconds: int) -> None:
         if seconds not in rules.COOLDOWN_CHOICES:
@@ -367,8 +377,43 @@ class Desk:
         return sorted(set(self.token_map) | set(self.odin_quotes))
 
     # ---- watchlist -----------------------------------------------------
+    def odin_month(self, sym: str) -> str | None:
+        """Month (JAN, DEC...) of the ODIN futures token that config.json has for this symbol.
+        None when the token is not a futures token or the ODIN file is not available."""
+        token = self.token_map.get(sym)
+        if not token:
+            return None
+        if not hasattr(self, "_futures"):
+            if not self.settings.odin_data_dir:
+                return None
+            self._futures = load_futures(Path(self.settings.odin_data_dir) / "instruments.json")
+        for code, t in self._futures.get(sym, {}).items():
+            if t == str(token):
+                return code[:3]
+        return None
+
+    def expiry_problem(self, p: Pair) -> str | None:
+        """Why this card must not trade, or None. A card is blocked when its ODIN
+        token and its MT5 symbol are in different expiry months."""
+        odin = self.odin_month(p.odin_symbol)
+        mt = mt_month(p.mt_symbol)
+        if odin and mt and odin != mt:
+            return f"ODIN token is {odin}, MT5 symbol is {mt}"
+        return None
+
+    def expiry_check(self, log: bool = False) -> list[str]:
+        """Flag every existing card whose ODIN and MT5 expiries differ."""
+        problems = []
+        for p in self.pairs.values():
+            text = self.expiry_problem(p)
+            if text:
+                problems.append(f"{p.odin_symbol} on {p.mt_symbol}: {text}")
+                if log:
+                    self.add_log("WARN", p.odin_symbol, f"Card blocked: {text}")
+        return problems
+
     def add_pairs(self, odin_symbols: list[str], account_id: str,
-                  mt_symbol: str = "") -> tuple[list[Pair], list[str]]:
+                  mt_symbol: str = "", expiry: str = "") -> tuple[list[Pair], list[str]]:
         """Add one card per ODIN symbol.
 
         With one ODIN symbol and an MT5 symbol picked, that pair is used.
@@ -385,15 +430,30 @@ class Desk:
         if not odin:
             raise DeskError("Pick at least one ODIN symbol.")
         mt_symbol = (mt_symbol or "").strip()
+        exp = (expiry or self.settings.expiry).strip().upper()[:3]
         if len(odin) == 1 and mt_symbol:
             pairs_to_add = {odin[0]: mt_symbol}
             missing: list[str] = []
+            odin_m = self.odin_month(odin[0])
+            if odin_m and odin_m != exp:
+                raise DeskError(f"{odin[0]}: ODIN token is {odin_m}, not {exp}. Pick the {exp} "
+                                "ODIN symbol or change the expiry.")
+            if mt_month(mt_symbol) not in (None, exp):
+                raise DeskError(f"{odin[0]}: MT5 symbol {mt_symbol} is {mt_month(mt_symbol)}, "
+                                f"not {exp}.")
         else:
             names = acct.symbols or []
-            pairs_to_add, missing = match_all(odin, names, self.settings.expiry)
+            pairs_to_add, missing = match_all(odin, names, exp)
+            for sym in list(pairs_to_add):
+                odin_m = self.odin_month(sym)
+                if odin_m and odin_m != exp:
+                    # Never add a symbol from a different expiry.
+                    self.add_log("WARN", sym, f"Not added: ODIN token is {odin_m}, not {exp}")
+                    pairs_to_add.pop(sym)
+                    missing.append(sym)
             if not pairs_to_add:
-                raise DeskError(f"No {self.settings.expiry} MT5 symbol found for these ODIN "
-                                f"symbols on {acct.name}. Pick an MT5 symbol by hand.")
+                raise DeskError(f"No {exp} MT5 symbol found for these ODIN symbols on {acct.name}. "
+                                "Pick an MT5 symbol by hand.")
         added = []
         for sym, mt in pairs_to_add.items():
             if any(p.odin_symbol == sym and p.account_id == account_id
@@ -556,6 +616,10 @@ class Desk:
         mq = self.mt_quotes.get((p.account_id, p.mt_symbol))
         if not acct or not acct.connected:
             p.state, p.sig_on = "MT5 account not connected", False
+            return None
+        problem = self.expiry_problem(p)
+        if problem:
+            p.state, p.sig_on = f"BLOCKED: {problem}", False
             return None
         if not oq or not mq:
             p.state, p.sig_on = "waiting for quotes", False

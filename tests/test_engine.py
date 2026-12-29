@@ -273,7 +273,7 @@ def test_add_pairs_auto_matches_and_reports_missing():
 
 def test_single_symbol_uses_picked_mt_symbol():
     desk, mt, clock, _ = live_desk()
-    added, missing = desk.add_pairs(["SBIN"], "a1", "SBINJAN")
+    added, missing = desk.add_pairs(["SBIN"], "a1", "SBINJAN", "JAN")
     assert added[0].mt_symbol == "SBINJAN" and missing == []
 
 
@@ -410,3 +410,59 @@ def test_all_prices_still_turns_auto_trading_off():
     step(desk)
     assert desk.orders_effective() is False and desk.feed_state == "quiet"
     assert "No ODIN price has moved" in desk.alert["text"]
+
+
+def _odin_months(desk, **months):
+    """Pretend config.json has these ODIN futures tokens: symbol -> (token, code)."""
+    desk._futures = {}
+    desk.token_map = {}
+    for sym, (token, code) in months.items():
+        desk.token_map[sym] = token
+        desk._futures.setdefault(sym, {})[code] = token
+
+
+def test_card_with_different_expiries_is_blocked_on_add():
+    desk, mt, clock, _ = live_desk()
+    _odin_months(desk, ABB=("54753", "JAN27"))          # ODIN token is JAN
+    try:
+        desk.add_pairs(["ABB"], "a1", "ABBDEC", "DEC")  # MT5 symbol is DEC
+        raise AssertionError("expected DeskError")
+    except Exception as exc:
+        assert "ODIN token is JAN" in str(exc) or "not DEC" in str(exc)
+    assert desk.pairs == {} or all(p.mt_symbol != "ABBDEC" for p in desk.pairs.values())
+
+
+def test_batch_add_only_takes_the_chosen_expiry():
+    desk, mt, clock, _ = live_desk()
+    _odin_months(desk, ABB=("54753", "JAN27"))
+    desk.accounts["a1"].symbols = ["ABBJAN", "ABBDEC"]
+    added, missing = desk.add_pairs(["ABB"], "a1", "", "JAN")
+    assert [p.mt_symbol for p in added] == ["ABBJAN"]
+    from desk.engine import DeskError
+    try:
+        desk.add_pairs(["ABB"], "a1", "", "DEC")         # ODIN is JAN, so DEC is refused
+        raise AssertionError("expected DeskError")
+    except DeskError:
+        pass
+
+
+def test_existing_mismatched_card_is_flagged_and_does_not_trade():
+    desk, mt, clock, pair = live_desk()
+    _odin_months(desk, MANAPPURAM=("55061", "JAN27"))
+    assert desk.expiry_check() != []                     # flagged (pair is MANAPPURAMDEC)
+    feed(desk, clock)
+    step(desk)
+    assert mt.orders == []
+    assert pair.state.startswith("BLOCKED")
+
+
+def test_disconnect_removes_the_accounts_cards_and_counts_them():
+    import asyncio
+    desk, mt, clock, _ = live_desk()
+    desk.accounts["a1"].symbols = ["ABBDEC", "TCSDEC"]
+    desk.add_pairs(["ABB", "TCS"], "a1", "", "DEC")
+    assert len(desk.pairs) >= 1
+    before = len(desk.pairs)
+    counts = asyncio.run(desk.remove_account("a1"))
+    assert counts["cards"] == before and desk.pairs == {}
+    assert "a1" not in desk.accounts

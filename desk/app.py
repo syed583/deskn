@@ -321,8 +321,8 @@ def create_app(desk: Desk | None = None, settings: Settings | None = None) -> Fa
 
     @app.delete("/api/accounts/{account_id}")
     async def remove_account(account_id: str):
-        await d.remove_account(account_id)
-        return {"ok": True}
+        counts = await d.remove_account(account_id)
+        return {"ok": True, **counts}
 
     class CooldownIn(BaseModel):
         cooldown_s: int
@@ -341,10 +341,11 @@ def create_app(desk: Desk | None = None, settings: Settings | None = None) -> Fa
         odin_symbols: list[str] = Field(max_length=500)
         account_id: str
         mt_symbol: str = Field(default="", max_length=64)
+        expiry: str = Field(default="", max_length=3)
 
     @app.post("/api/watch")
     async def add_watch(body: WatchIn):
-        added, missing = d.add_pairs(body.odin_symbols, body.account_id, body.mt_symbol)
+        added, missing = d.add_pairs(body.odin_symbols, body.account_id, body.mt_symbol, body.expiry)
         return {"added": len(added), "missing": missing, "expiry": d.settings.expiry}
 
     @app.get("/api/expiry")

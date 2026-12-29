@@ -6,6 +6,16 @@ for example ABBDEC, APOLLOHOSPDEC. The expiry token (DEC) is the setting
 DESK_EXPIRY in .env. Change it when the front month rolls over.
 """
 from __future__ import annotations
+import re
+
+
+_MONTH_END = re.compile(r"(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})?$", re.IGNORECASE)
+
+
+def mt_month(mt_symbol: str) -> str | None:
+    """Expiry month at the end of an MT5 symbol: ABBJAN -> JAN, LEADDEC26 -> DEC, ABB -> None."""
+    m = _MONTH_END.search((mt_symbol or "").strip().upper())
+    return m.group(1) if m else None
 
 
 def expiry_symbol(odin_symbol: str, expiry: str) -> str:
