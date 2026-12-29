@@ -477,3 +477,13 @@ def test_disconnect_popup_says_what_was_removed():
     assert desk.alert["title"] == "Account disconnected"
     assert f"Removed {counts['stocks']} stock(s) and {counts['cards']} card(s)" in desk.alert["text"]
     assert counts["cards"] == 3                          # MANAPPURAM from the helper + ABB + TCS
+
+
+def test_remove_all_cards_keeps_accounts_connected():
+    desk, mt, clock, _ = live_desk()
+    desk.accounts["a1"].symbols = ["ABBDEC", "TCSDEC"]
+    desk.add_pairs(["ABB", "TCS"], "a1", "", "DEC")
+    n = desk.remove_all_pairs()
+    assert n == 3 and desk.pairs == {}
+    assert "a1" in desk.accounts and desk.accounts["a1"].connected is not None
+    assert desk.alert["title"] == "Watchlist cleared"

@@ -493,6 +493,15 @@ class Desk:
         self.save_state()
         return pair
 
+    def remove_all_pairs(self) -> int:
+        """Remove every watch card. Accounts stay connected."""
+        n = len(self.pairs)
+        self.pairs.clear()
+        self.save_state()
+        self._resubscribe()
+        self._alert("ok", f"Removed all {n} card(s) from the watchlist.", title="Watchlist cleared")
+        return n
+
     def remove_pair(self, pair_id: str) -> None:
         if not self.pairs.pop(pair_id, None):
             raise DeskError("Unknown watch card.")

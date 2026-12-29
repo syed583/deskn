@@ -382,6 +382,10 @@ def create_app(desk: Desk | None = None, settings: Settings | None = None) -> Fa
         d.update_pair(pair_id, body.spread_pct, body.qty, body.minutes)
         return {"ok": True}
 
+    @app.delete("/api/watch")
+    async def delete_all_watch():
+        return {"ok": True, "removed": d.remove_all_pairs()}
+
     @app.delete("/api/watch/{pair_id}")
     async def delete_watch(pair_id: str):
         d.remove_pair(pair_id)

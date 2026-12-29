@@ -115,18 +115,32 @@ function render(s) {
 
 function renderCards(pairs) {
   const filter = $("search").value.trim().toUpperCase();
+  const online = new Set((state ? state.accounts : []).filter((a) => a.connected).map((a) => a.id));
   const seen = new Set();
+  let hidden = 0;
   for (const p of pairs) {
     seen.add(p.id);
     let c = cards.get(p.id);
     if (!c) { c = buildCard(p); cards.set(p.id, c); $("cards").append(c.el); }
     updateCard(c, p);
     const text = `${p.odin_symbol} ${p.mt_symbol} ${p.account_name}`.toUpperCase();
-    c.el.classList.toggle("hidden", !!filter && !text.includes(filter));
+    // Cards of a disconnected account stay saved but are not shown.
+    const offline = !online.has(p.account_id);
+    if (offline) hidden++;
+    c.el.classList.toggle("hidden", offline || (!!filter && !text.includes(filter)));
   }
   for (const [id, c] of cards) if (!seen.has(id)) { c.el.remove(); cards.delete(id); }
   $("empty").classList.toggle("hidden", pairs.length > 0);
+  $("hiddenNote").textContent = hidden
+    ? `${hidden} card(s) hidden: their MT5 account is disconnected. Connect the account to show them.` : "";
+  $("hiddenNote").classList.toggle("hidden", !hidden);
 }
+$("removeAllBtn").addEventListener("click", async () => {
+  const n = state ? state.pairs.length : 0;
+  if (!n) { alert("There are no cards to remove."); return; }
+  if (!confirm(`Remove all ${n} card(s) from the watchlist?\n\nAccounts stay connected. This cannot be undone.`)) return;
+  await api("DELETE", "/api/watch").catch((e) => alert(e.message));
+});
 
 function sideBlock(title) {
   const live = h("span", { class: "live", text: "● LIVE" });
