@@ -218,9 +218,10 @@ class Desk:
             pass
 
     # ---- orders switch -------------------------------------------------
-    def _alert(self, level: str, text: str) -> None:
+    def _alert(self, level: str, text: str, title: str = "") -> None:
         self._alert_id += 1
-        self.alert = {"id": self._alert_id, "level": level, "text": text, "ts": self.now()}
+        self.alert = {"id": self._alert_id, "level": level, "text": text, "title": title,
+                      "ts": self.now()}
         self.add_log("ERR" if level == "error" else "OK", "", text)
 
     def _feed_lost(self, reason: str) -> None:
@@ -347,8 +348,9 @@ class Desk:
             del self.mt_quotes[key]
         self.save_state()
         self._resubscribe()
-        self.add_log("OK", "", f"MT5 account disconnected: {acct.name}. "
-                     f"Removed {stocks} stock(s) and {len(cards)} card(s).")
+        text = (f"{acct.name} is disconnected. Removed {stocks} stock(s) and "
+                f"{len(cards)} card(s) from the watchlist.")
+        self._alert("ok", text, title="Account disconnected")
         return {"stocks": stocks, "cards": len(cards)}
 
     def set_cooldown(self, account_id: str, seconds: int) -> None:

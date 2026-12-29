@@ -57,7 +57,8 @@ async function poll() {
 
 let shownAlertId = 0;
 function showFeedPopup(alert) {
-  $("feedTitle").textContent = alert.level === "error" ? "ODIN feed problem" : "ODIN feed back";
+  $("feedTitle").textContent = alert.title
+    || (alert.level === "error" ? "ODIN feed problem" : "ODIN feed back");
   $("feedText").textContent = alert.text;
   $("feedModal").classList.remove("hidden");
 }

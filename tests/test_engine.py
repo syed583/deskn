@@ -466,3 +466,14 @@ def test_disconnect_removes_the_accounts_cards_and_counts_them():
     counts = asyncio.run(desk.remove_account("a1"))
     assert counts["cards"] == before and desk.pairs == {}
     assert "a1" not in desk.accounts
+
+
+def test_disconnect_popup_says_what_was_removed():
+    import asyncio
+    desk, mt, clock, _ = live_desk()
+    desk.accounts["a1"].symbols = ["ABBDEC", "TCSDEC"]
+    desk.add_pairs(["ABB", "TCS"], "a1", "", "DEC")
+    counts = asyncio.run(desk.remove_account("a1"))
+    assert desk.alert["title"] == "Account disconnected"
+    assert f"Removed {counts['stocks']} stock(s) and {counts['cards']} card(s)" in desk.alert["text"]
+    assert counts["cards"] == 3                          # MANAPPURAM from the helper + ABB + TCS
