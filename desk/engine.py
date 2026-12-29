@@ -329,7 +329,35 @@ class Desk:
         self.add_log("OK", "", f"MT5 account connected: {acct.name}"
                                f"{' (investor, read-only)' if acct.investor else ''}"
                                f"{' via SOCKS5 proxy ' + acct.proxy['host'] if acct.proxy else ''}")
+        if self.mode == "live" and not acct.investor:
+            await self.auto_add_current_month(acct)
         return acct
+
+    async def auto_add_current_month(self, acct: Account) -> int:
+        """On connect: add a card for every ODIN stock whose token is in the running
+        expiry month and whose MT5 contract exists on this account. Existing cards are
+        kept. Cards do not trade unless Auto trading is turned ON (it starts OFF)."""
+        exp = self.settings.expiry.strip().upper()[:3]
+        try:
+            if not acct.symbols:
+                acct.symbols = await self.mt.symbol_list(acct.token)
+        except MTError as exc:
+            self.add_log("WARN", "", f"Could not read {acct.name} symbols: {exc}")
+            return 0
+        odin = sorted(s for s in self.odin_symbols() if self.odin_month(s) == exp)
+        if not odin:
+            self.add_log("WARN", "", f"No ODIN stock has a {exp} token in config.json: nothing auto-added")
+            return 0
+        before = len(self.pairs)
+        try:
+            self.add_pairs(odin, acct.id, "", exp)
+        except DeskError as exc:
+            self.add_log("WARN", "", f"Auto-add on {acct.name}: {exc}")
+            return 0
+        added = len(self.pairs) - before
+        self.add_log("OK", "", f"Auto-added {added} {exp} card(s) on {acct.name}. "
+                     "They do not trade until Auto trading is turned ON.")
+        return added
 
     async def remove_account(self, account_id: str) -> dict:
         acct = self.accounts.pop(account_id, None)

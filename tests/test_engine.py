@@ -16,6 +16,9 @@ class FakeMT:
     def __init__(self, fail=None):
         self.orders, self.connects, self.fail = [], [], fail
 
+    async def symbol_list(self, token):
+        return []
+
     async def connect_ex(self, user, password, server):
         self.connects.append((user, server))
         return "tok-secret-1"
@@ -487,3 +490,18 @@ def test_remove_all_cards_keeps_accounts_connected():
     assert n == 3 and desk.pairs == {}
     assert "a1" in desk.accounts and desk.accounts["a1"].connected is not None
     assert desk.alert["title"] == "Watchlist cleared"
+
+
+def test_connect_adds_only_the_running_month_cards():
+    import asyncio
+    desk, mt, clock, _ = live_desk()
+    desk._futures = {"ABB": {"JAN27": "54753"}, "TCS": {"DEC26": "59132"}}
+    desk.token_map = {"ABB": "54753", "TCS": "59132"}
+    acct = desk.accounts["a1"]
+    acct.symbols = ["ABBJAN", "TCSDEC"]
+    before = dict(desk.pairs)
+    added = asyncio.run(desk.auto_add_current_month(acct))
+    assert added == 1
+    new = [p for p in desk.pairs.values() if p.id not in before]
+    assert [(p.odin_symbol, p.mt_symbol) for p in new] == [("TCS", "TCSDEC")]
+    assert all(p.id in desk.pairs for p in before.values())     # existing cards kept
