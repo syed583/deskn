@@ -521,6 +521,39 @@ class Desk:
         self.save_state()
         return pair
 
+    async def holdings(self, account_id: str) -> list[dict]:
+        """Read-only. Open MT5 positions of one account, netted per symbol.
+        buy/sell are lots; net = buy - sell. Demo accounts have no positions."""
+        acct = self.accounts.get(account_id)
+        if not acct:
+            raise DeskError("Unknown account.")
+        if self.mode == "demo" or not acct.token:
+            return []
+        try:
+            rows = await self.mt.opened_orders(acct.token)
+        except MTError as exc:
+            raise DeskError(f"Could not read holdings: {exc}") from None
+        out: dict[str, dict] = {}
+        for r in rows:
+            sym = str(r.get("symbol") or r.get("Symbol") or "").strip().upper()
+            if not sym:
+                continue
+            t = r.get("type", r.get("Type"))
+            is_sell = t in (1, "1") or str(t).upper() in ("SELL", "ORDER_TYPE_SELL")
+            vol = float(r.get("volume") or r.get("Volume") or 0)
+            item = out.setdefault(sym, {"symbol": sym, "buy": 0.0, "sell": 0.0,
+                                        "positions": 0, "profit": 0.0})
+            item["sell" if is_sell else "buy"] += vol
+            item["positions"] += 1
+            item["profit"] += float(r.get("profit") or r.get("Profit") or 0)
+        result = []
+        for item in sorted(out.values(), key=lambda x: x["symbol"]):
+            item["net"] = round(item["buy"] - item["sell"], 4)
+            item["buy"], item["sell"] = round(item["buy"], 4), round(item["sell"], 4)
+            item["profit"] = round(item["profit"], 2)
+            result.append(item)
+        return result
+
     def remove_all_pairs(self) -> int:
         """Remove every watch card. Accounts stay connected."""
         n = len(self.pairs)

@@ -149,6 +149,13 @@ class MTClient:
     async def account_summary(self, token: str) -> dict:
         return await self._get("/AccountSummary", {"id": token})
 
+    async def opened_orders(self, token: str) -> list[dict]:
+        """Read-only: the account's open positions (one dict per position)."""
+        data = await self._get("/OpenedOrders", {"id": token})
+        if isinstance(data, dict):
+            data = data.get("orders") or data.get("positions") or []
+        return [r for r in (data or []) if isinstance(r, dict)]
+
     async def get_quote(self, token: str, symbol: str) -> dict:
         return await self._get("/GetQuote", {"id": token, "symbol": symbol})
 

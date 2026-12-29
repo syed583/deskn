@@ -382,6 +382,10 @@ def create_app(desk: Desk | None = None, settings: Settings | None = None) -> Fa
         d.update_pair(pair_id, body.spread_pct, body.qty, body.minutes)
         return {"ok": True}
 
+    @app.get("/api/accounts/{account_id}/holdings")
+    async def account_holdings(account_id: str):
+        return {"holdings": await d.holdings(account_id)}
+
     @app.delete("/api/watch")
     async def delete_all_watch():
         return {"ok": True, "removed": d.remove_all_pairs()}

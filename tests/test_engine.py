@@ -19,6 +19,9 @@ class FakeMT:
     async def symbol_list(self, token):
         return []
 
+    async def opened_orders(self, token):
+        return []
+
     async def connect_ex(self, user, password, server):
         self.connects.append((user, server))
         return "tok-secret-1"
@@ -505,3 +508,20 @@ def test_connect_adds_only_the_running_month_cards():
     new = [p for p in desk.pairs.values() if p.id not in before]
     assert [(p.odin_symbol, p.mt_symbol) for p in new] == [("TCS", "TCSDEC")]
     assert all(p.id in desk.pairs for p in before.values())     # existing cards kept
+
+
+def test_holdings_nets_positions_per_symbol():
+    import asyncio
+    desk, mt, clock, _ = live_desk()
+
+    class Positions(FakeMT):
+        async def opened_orders(self, token):
+            return [{"symbol": "ABBJAN", "type": 0, "volume": 250, "profit": 10.5},
+                    {"symbol": "ABBJAN", "type": 1, "volume": 100, "profit": -2},
+                    {"symbol": "TCSDEC", "type": "BUY", "volume": 5, "profit": 0}]
+    desk.mt = Positions()
+    rows = asyncio.run(desk.holdings("a1"))
+    abb = [r for r in rows if r["symbol"] == "ABBJAN"][0]
+    assert abb["net"] == 150 and abb["buy"] == 250 and abb["sell"] == 100
+    assert abb["positions"] == 2 and abb["profit"] == 8.5
+    assert [r["symbol"] for r in rows] == ["ABBJAN", "TCSDEC"]
