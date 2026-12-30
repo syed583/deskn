@@ -302,11 +302,13 @@ $("logClear").addEventListener("click", () => { logHideBelow = lastLogId; render
 let tradeRows = [];
 async function loadTrades() {
   try { tradeRows = await api("GET", "/api/trades?limit=500"); } catch { return; }
+  fillTradeAccounts();
   renderTrades();
 }
 function renderTrades() {
   const st = $("tradeStatus").value, q = $("tradeSearch").value.trim().toUpperCase();
-  const rows = tradeRows.filter((r) => (!st || r.status === st) &&
+  const acct = $("tradeAccount").value;
+  const rows = tradeRows.filter((r) => (!acct || r.account === acct) && (!st || r.status === st) &&
     (!q || `${r.symbol} ${r.mt_symbol} ${r.account}`.toUpperCase().includes(q)));
   const colour = { FILLED: "pos", "DEMO FILL": "pos", FAILED: "neg", "NOT FILLED": "neg", BLOCKED: "" };
   $("tradeBody").replaceChildren(...rows.map((r) => h("tr", {},
@@ -322,6 +324,14 @@ function renderTrades() {
   $("tradeEmpty").classList.toggle("hidden", rows.length > 0);
 }
 $("tradeStatus").addEventListener("change", renderTrades);
+$("tradeAccount").addEventListener("change", renderTrades);
+function fillTradeAccounts() {
+  const cur = $("tradeAccount").value;
+  const names = [...new Set((state ? state.accounts : []).map((a) => a.name))];
+  $("tradeAccount").replaceChildren(h("option", { value: "", text: "All accounts" }),
+    ...names.map((n) => h("option", { value: n, text: n })));
+  $("tradeAccount").value = names.includes(cur) ? cur : "";
+}
 $("tradeSearch").addEventListener("input", renderTrades);
 setInterval(() => { if (!$("view-trades").classList.contains("hidden")) loadTrades(); }, 2000);
 
@@ -531,12 +541,26 @@ function drawAccounts() {
             : h("div", { class: "set-help", text: "No open positions on this account." }));
         } catch (e) { holdBox.replaceChildren(h("div", { class: "msg", text: e.message })); }
       } });
+    // Per-account Auto. Starts OFF on every Desk start; needs the global switch too.
+    const autoBtn = h("button", { class: "btn " + (a.auto ? "btn-green" : "btn-red"),
+      text: a.auto ? "Auto: ON" : "Auto: OFF",
+      title: a.investor ? "Investor (read-only) accounts cannot trade" : "Send this account's orders when Auto trading is ON",
+      onclick: async () => {
+        const turnOn = !a.auto;
+        if (turnOn && !confirm(`Turn Auto ON for ${a.name}?\n\nOrders go to this account only while the global Auto trading switch is also ON.`)) return;
+        await api("PATCH", `/api/accounts/${encodeURIComponent(a.id)}/auto`, { auto: turnOn })
+          .catch((e) => alert(e.message));
+        setTimeout(drawAccounts, 300);
+      } });
+    autoBtn.disabled = !!a.investor;   // set as a property: an attribute would stay "disabled" even when false
+    const posBtn = h("button", { class: "btn", text: "Positions", title: "Open positions and Close",
+      onclick: () => openPositions(a) });
     return h("div", { class: "acct" },
       h("div", { class: "acct-top" },
         h("span", { class: "acct-name", text: a.name }),
         h("span", { class: "pill", text: a.connected ? "CONNECTED" : "OFFLINE" }),
         a.investor ? h("span", { class: "pill ro", text: "INVESTOR · READ-ONLY" }) : "",
-        h("span", { class: "spacer" }), cd, holdBtn,
+        h("span", { class: "spacer" }), cd, autoBtn, posBtn, holdBtn,
         h("button", { class: "btn btn-red", text: "Disconnect", onclick: async () => {
           const cards = state ? state.pairs.filter((p) => p.account_id === a.id) : [];
           const stocks = new Set(cards.map((p) => p.odin_symbol)).size;
@@ -549,6 +573,41 @@ function drawAccounts() {
       holdBox);
   }));
 }
+// ---- Positions per account (Close is confirmed and sends a real order) --------
+let posAcct = null, posTimer = null;
+function openPositions(a) {
+  posAcct = a; $("posTitle").textContent = `Positions — ${a.name} (#${a.login})`;
+  $("posMsg").textContent = ""; $("posModal").classList.remove("hidden");
+  loadPositions();
+  clearInterval(posTimer); posTimer = setInterval(loadPositions, 5000);
+}
+async function loadPositions() {
+  if (!posAcct || $("posModal").classList.contains("hidden")) return;
+  try {
+    const r = await api("GET", `/api/accounts/${encodeURIComponent(posAcct.id)}/positions`);
+    const rows = r.positions || [];
+    $("posEmpty").classList.toggle("hidden", rows.length > 0);
+    $("posBody").replaceChildren(...rows.map((p) => {
+      const vol = h("input", { class: "input narrow", type: "number", min: "0", step: "any", value: String(p.volume), title: "Lots to close (0 = all)" });
+      return h("tr", {},
+        h("td", { text: String(p.ticket) }), h("td", { text: p.symbol }),
+        h("td", {}, h("span", { class: "lvl " + (p.side === "BUY" ? "OK" : "ERR"), text: p.side })),
+        h("td", { text: String(p.volume) }), h("td", { text: String(p.open_price) }),
+        h("td", { class: p.profit >= 0 ? "pos" : "neg", text: String(p.profit) }),
+        h("td", {}, vol, h("button", { class: "btn btn-red", text: "Close", onclick: () => closePosition(p, Number(vol.value || 0)) })));
+    }));
+  } catch (e) { $("posMsg").textContent = e.message; }
+}
+async function closePosition(p, volume) {
+  const lots = volume > 0 ? volume : p.volume;
+  if (!confirm(`Close ${lots} of ${p.symbol} (${p.side}) on ${posAcct.name}, ticket ${p.ticket}?\n\nThis sends a REAL close order to the broker.`)) return;
+  try {
+    const r = await api("POST", `/api/accounts/${encodeURIComponent(posAcct.id)}/positions/${p.ticket}/close`, { volume });
+    $("posMsg").textContent = r.status === "FILLED" ? "Closed." : "Close sent, not confirmed. Check MT5.";
+  } catch (e) { $("posMsg").textContent = e.message; }
+  loadPositions(); loadTrades();
+}
+$("posRefresh").addEventListener("click", loadPositions);
 $("proxyOn").addEventListener("change", (e) => {
   $("proxyBox").classList.toggle("hidden", !e.target.checked);
 });

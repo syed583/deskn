@@ -55,7 +55,7 @@ def live_desk(orders_enabled=True, fail=None, investor=False):
     desk = Desk(Settings(mode="live", orders_enabled=orders_enabled, mt_password=SECRET),
                 mt=mt, now=clock, state_file=None)
     desk.accounts["a1"] = Account(id="a1", name="Acct 1", login="111", server="Srv",
-                                  investor=investor, token="tok-secret-1")
+                                  investor=investor, token="tok-secret-1", auto=True)
     pair = desk.add_pairs(["MANAPPURAM"], "a1", "MANAPPURAMDEC")[0][0]
     desk.odin_connected = True                    # the ODIN feed is up in these tests
     return desk, mt, clock, pair
@@ -525,3 +525,68 @@ def test_holdings_nets_positions_per_symbol():
     assert abb["net"] == 150 and abb["buy"] == 250 and abb["sell"] == 100
     assert abb["positions"] == 2 and abb["profit"] == 8.5
     assert [r["symbol"] for r in rows] == ["ABBJAN", "TCSDEC"]
+
+
+def test_account_auto_off_blocks_orders_even_with_global_switch_on():
+    desk, mt, clock, _ = live_desk()
+    desk.accounts["a1"].auto = False
+    desk.set_orders(True)
+    feed(desk, clock)
+    step(desk)
+    assert mt.orders == []
+    assert any("Auto OFF on Acct 1" in m for m in messages(desk, "SIG"))
+
+
+def test_account_auto_starts_off_and_is_not_saved():
+    desk, mt, clock, _ = live_desk()
+    desk.accounts["a1"].auto = False
+    desk.set_account_auto("a1", True)
+    assert desk.accounts["a1"].public()["auto"] is True
+    assert "auto" not in desk.accounts["a1"].__dict__.get("_saved", {})
+
+
+class PositionsMT(FakeMT):
+    def __init__(self):
+        super().__init__()
+        self.closed = []
+
+    async def opened_orders(self, token):
+        return [{"ticket": 7001, "symbol": "ABBJAN", "type": 0, "volume": 2, "price": 100, "profit": 5},
+                {"ticket": 7002, "symbol": "TCSDEC", "type": 1, "volume": 1, "price": 50, "profit": -1}]
+
+    async def order_close(self, token, ticket, lots=0, price=0, slippage=0):
+        self.closed.append((ticket, lots))
+        return {"ticket": ticket, "state": 4, "closePrice": 101}
+
+
+def test_positions_listed_and_close_checks_ticket_first():
+    import asyncio
+    desk, mt, clock, _ = live_desk()
+    desk.mt = PositionsMT()
+    rows = asyncio.run(desk.positions("a1"))
+    assert [r["ticket"] for r in rows] == [7001, 7002]
+    assert rows[1]["side"] == "SELL"
+    try:
+        asyncio.run(desk.close_position("a1", 999))
+        raise AssertionError("closed an unknown ticket")
+    except Exception as exc:
+        assert "no longer open" in str(exc)
+    assert desk.mt.closed == []
+    row = asyncio.run(desk.close_position("a1", 7001))
+    assert desk.mt.closed == [(7001, 2)]
+    assert row["status"] == "FILLED" and row["side"] == "CLOSE BUY"
+    assert any(t["ticket"] == 7001 for t in desk.trades)
+
+
+def test_close_partial_volume_and_investor_and_demo_refused():
+    import asyncio
+    desk, mt, clock, _ = live_desk()
+    desk.mt = PositionsMT()
+    asyncio.run(desk.close_position("a1", 7001, volume=1))
+    assert desk.mt.closed == [(7001, 1)]
+    desk.accounts["a1"].investor = True
+    try:
+        asyncio.run(desk.close_position("a1", 7001))
+        raise AssertionError("investor close allowed")
+    except Exception as exc:
+        assert "read-only" in str(exc)

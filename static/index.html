@@ -78,6 +78,7 @@
 
   <section id="view-trades" class="view hidden">
     <div class="toolbar">
+      <select id="tradeAccount" class="input narrow"><option value="">All accounts</option></select>
       <select id="tradeStatus" class="input narrow">
         <option value="">All statuses</option>
         <option>FILLED</option><option>DEMO FILL</option><option>NOT FILLED</option>
@@ -168,6 +169,19 @@
   </div>
 </div>
 
+<div id="posModal" class="modal hidden">
+  <div class="dialog">
+    <div class="dialog-head"><span id="posTitle">Positions</span><button class="x" data-close>×</button></div>
+    <div class="dialog-body">
+      <div class="set-help">Open positions on this account, read from MT5. Close sends a real order to the broker after you confirm.</div>
+      <div class="toolbar"><button id="posRefresh" class="btn">Refresh</button><span class="spacer"></span><span id="posMsg" class="msg"></span></div>
+      <table class="table small"><thead><tr><th>Ticket</th><th>Symbol</th><th>Side</th><th>Volume</th><th>Open</th><th>Profit</th><th>Close</th></tr></thead>
+        <tbody id="posBody"></tbody></table>
+      <div id="posEmpty" class="empty hidden">No open positions on this account.</div>
+    </div>
+    <div class="dialog-foot"><button class="btn" data-close>Close</button></div>
+  </div>
+</div>
 <div id="acctModal" class="modal hidden">
   <div class="dialog">
     <div class="dialog-head"><span>MT API — MT5 Connections</span><button class="x" data-close>×</button></div>

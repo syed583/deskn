@@ -382,6 +382,25 @@ def create_app(desk: Desk | None = None, settings: Settings | None = None) -> Fa
         d.update_pair(pair_id, body.spread_pct, body.qty, body.minutes)
         return {"ok": True}
 
+    class AutoIn(BaseModel):
+        auto: bool
+
+    class CloseIn(BaseModel):
+        volume: float = Field(default=0, ge=0, le=1e6)
+
+    @app.patch("/api/accounts/{account_id}/auto")
+    async def account_auto(account_id: str, body: AutoIn):
+        d.set_account_auto(account_id, body.auto)
+        return d.accounts[account_id].public()
+
+    @app.get("/api/accounts/{account_id}/positions")
+    async def account_positions(account_id: str):
+        return {"positions": await d.positions(account_id)}
+
+    @app.post("/api/accounts/{account_id}/positions/{ticket}/close")
+    async def account_close(account_id: str, ticket: int, body: CloseIn):
+        return await d.close_position(account_id, ticket, body.volume)
+
     @app.get("/api/accounts/{account_id}/holdings")
     async def account_holdings(account_id: str):
         return {"holdings": await d.holdings(account_id)}

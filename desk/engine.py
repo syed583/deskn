@@ -47,13 +47,14 @@ class Account:
     proxy: dict | None = None                      # {host, port, user}; no proxy password
     token: str = field(default="", repr=False)     # session token; server-side only
     symbols: list[str] | None = field(default=None, repr=False)
+    auto: bool = False                             # per-account Auto; never saved, starts OFF
 
     def public(self) -> dict:
         """What the browser may see. No token, no password (never stored)."""
         return {"id": self.id, "name": self.name, "login": self.login,
                 "server": self.server, "investor": self.investor,
                 "cooldown_s": self.cooldown_s, "connected": self.connected,
-                "currency": self.currency,
+                "currency": self.currency, "auto": self.auto,
                 "proxy": ({"host": self.proxy["host"], "port": self.proxy["port"],
                            "user": self.proxy.get("user", "")} if self.proxy else None)}
 
@@ -167,6 +168,9 @@ class Desk:
                "price": price, "ticket": order.get("ticket") or "",
                "state": order.get("state", "") if order else "",
                "status": status, "error": error, "mode": self.mode}
+        self._write_trade(row)
+
+    def _write_trade(self, row: dict) -> None:
         self.trades.append(row)
         if self.trades_file:
             try:
@@ -175,6 +179,74 @@ class Desk:
                     fh.write(json.dumps(row) + "\n")
             except OSError:
                 pass
+
+    def set_account_auto(self, account_id: str, enabled: bool) -> None:
+        acct = self.accounts.get(account_id)
+        if not acct:
+            raise DeskError("Unknown account.")
+        if enabled and acct.investor:
+            raise DeskError("Investor (read-only) accounts cannot trade.")
+        acct.auto = bool(enabled)
+        note = "ON" if acct.auto else "OFF"
+        extra = "" if self.orders_effective() else " (the global Auto trading switch is still OFF)"
+        self.add_log("WARN" if acct.auto else "OK", "", f"Auto {note} on {acct.name}{extra}")
+
+    async def positions(self, account_id: str) -> list[dict]:
+        """Read-only. Each open MT5 position of one account, with its ticket."""
+        acct = self.accounts.get(account_id)
+        if not acct:
+            raise DeskError("Unknown account.")
+        if self.mode == "demo" or not acct.token:
+            return []
+        try:
+            rows = await self.mt.opened_orders(acct.token)
+        except MTError as exc:
+            raise DeskError(f"Could not read positions: {exc}") from None
+        out = []
+        for r in rows:
+            t = r.get("type", r.get("Type"))
+            is_sell = t in (1, "1") or str(t).upper() in ("SELL", "ORDER_TYPE_SELL")
+            out.append({"ticket": int(r.get("ticket") or r.get("Ticket") or 0),
+                        "symbol": str(r.get("symbol") or r.get("Symbol") or ""),
+                        "side": "SELL" if is_sell else "BUY",
+                        "volume": float(r.get("volume") or r.get("Volume") or 0),
+                        "open_price": float(r.get("price") or r.get("openPrice") or 0),
+                        "profit": round(float(r.get("profit") or r.get("Profit") or 0), 2)})
+        return [p for p in out if p["ticket"]]
+
+    async def close_position(self, account_id: str, ticket: int, volume: float = 0) -> dict:
+        """Close one open position of one account. volume 0 = the whole position.
+        The ticket must be an open position on this account right now."""
+        acct = self.accounts.get(account_id)
+        if not acct:
+            raise DeskError("Unknown account.")
+        if acct.investor:
+            raise DeskError("Investor (read-only) accounts cannot close trades.")
+        if self.mode == "demo":
+            raise DeskError("Demo mode has no real positions to close.")
+        if not acct.token:
+            raise DeskError("Account is not connected.")
+        pos = next((p for p in await self.positions(account_id) if p["ticket"] == int(ticket)), None)
+        if not pos:
+            raise DeskError("That position is no longer open on this account.")
+        lots = pos["volume"] if not volume else min(float(volume), pos["volume"])
+        if lots <= 0:
+            raise DeskError("Volume must be above 0.")
+        try:
+            res = await self.mt.order_close(acct.token, pos["ticket"], lots=lots)
+        except MTError as exc:
+            self.add_log("ERR", "", f"CLOSE ticket {pos['ticket']} {pos['symbol']} on {acct.name} failed: {exc}")
+            raise DeskError(f"Close failed: {exc}") from None
+        filled = fill_confirmed(res)
+        row = {"ts": self.now(), "account": acct.name, "symbol": "", "mt_symbol": pos["symbol"],
+               "side": f"CLOSE {pos['side']}", "qty": lots, "price": res.get("closePrice") or res.get("price") or "",
+               "ticket": pos["ticket"], "state": res.get("state", ""),
+               "status": "FILLED" if filled else "NOT FILLED", "error": "", "mode": self.mode}
+        self._write_trade(row)
+        self.add_log("OK" if filled else "WARN", "",
+                     f"CLOSE {lots:g} of ticket {pos['ticket']} {pos['symbol']} on {acct.name}: "
+                     f"{'closed' if filled else 'not confirmed, check MT5'}")
+        return row
 
     def trades_list(self, limit: int = 500) -> list[dict]:
         return list(self.trades)[-limit:][::-1]
@@ -730,12 +802,14 @@ class Desk:
         first = not p.sig_on
         p.sig_on = True
         p.state = f"{side} signal"
-        if not self.orders_effective():
+        if not self.orders_effective() or not acct.auto:
+            # Both the global switch and this account's Auto must be ON to send an order.
+            why = "orders OFF" if not self.orders_effective() else f"Auto OFF on {acct.name}"
             if first or acct.cooldown_s > 0:
                 self.cooldowns.mark(acct.id, p.odin_symbol, now)
-                p.last_action = f"SIGNAL (orders OFF) {side}"
+                p.last_action = f"SIGNAL ({why}) {side}"
                 self.add_log("SIG", p.odin_symbol,
-                             f"SIGNAL (orders OFF) {side} {p.mt_symbol} on {acct.name}: {detail}")
+                             f"SIGNAL ({why}) {side} {p.mt_symbol} on {acct.name}: {detail}")
             return None
         self.cooldowns.mark(acct.id, p.odin_symbol, now)
         if acct.investor:
