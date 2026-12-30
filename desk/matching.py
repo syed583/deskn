@@ -22,20 +22,40 @@ def expiry_symbol(odin_symbol: str, expiry: str) -> str:
     return odin_symbol.strip().upper() + expiry.strip().upper()
 
 
+_BASE = re.compile(r"[A-Z0-9&]+")
+
+
+def base_name(mt_symbol: str) -> str:
+    """The stock name at the front of a broker symbol: 'PIDILITIND _I' -> PIDILITIND,
+    'ABB/01' -> ABB, 'XYZ.NS' -> XYZ, 'ABB-EQ' -> ABB. Any suffix is ignored."""
+    m = _BASE.match((mt_symbol or "").strip().upper())
+    return m.group(0) if m else ""
+
+
 def name_match(odin_symbol: str, mt_symbols: list[str]) -> str | None:
-    """Plain-name match for brokers whose stock symbols have no month: ABB -> ABB or ABB/01.
-    A symbol with a month (ABBJAN, ABBDEC) is never used here, and ABB/02 is not ABB/01."""
+    """Plain-name match for brokers without months, whatever their suffix style.
+    The exact name wins. Otherwise a symbol is used only when it is the ONLY candidate
+    for that stock name. If the broker lists two or more (ABB/01 and ABB/02, or ABB _I
+    and ABB _II), nothing is matched automatically: pick the contract by hand.
+    Symbols with a month (ABBJAN, ABBDEC) are never used here."""
     want = odin_symbol.strip().upper()
-    exact = slashed = None
+    if not want:
+        return None
+    exact = None
+    candidates = []
     for s in mt_symbols:
         u = s.strip().upper()
-        if mt_month(u):
+        if mt_month(u) or base_name(u) != want:
             continue
-        if u == want and exact is None:
-            exact = s
-        elif re.fullmatch(re.escape(want) + r"(?:/01| ?_I)", u) and slashed is None:
-            slashed = s
-    return exact or slashed
+        if u == want:
+            exact = exact or s
+        else:
+            candidates.append(s)
+    if exact:
+        return exact
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
 
 
 def match_mt_symbol(odin_symbol: str, mt_symbols: list[str], expiry: str) -> str | None:

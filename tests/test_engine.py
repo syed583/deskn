@@ -642,7 +642,7 @@ def test_plain_name_match_only_for_plain_or_slash01():
     from desk.matching import match_mt_symbol, name_match
     assert match_mt_symbol("ABB", ["ABB/01", "ABBJAN"], "JAN") == "ABBJAN"   # month wins
     assert match_mt_symbol("ABB", ["ABB/01", "ABBDEC"], "JAN") == "ABB/01"  # plain name
-    assert match_mt_symbol("ABB", ["ABB/02"], "JAN") is None                # not /01
+    assert match_mt_symbol("ABB", ["ABB/02"], "JAN") == "ABB/02"             # only candidate: used
     assert match_mt_symbol("ABB", ["ABBDEC"], "JAN") is None                # other month
     assert name_match("ABB", ["ABB"]) == "ABB"
 
@@ -771,6 +771,27 @@ def test_slow_broker_does_not_hold_up_the_loop():
 
 def test_underscore_I_suffix_matches_the_plain_name():
     from desk.matching import match_mt_symbol
-    assert match_mt_symbol("PIDILITIND", ["PIDILITIND _I", "PIDILITIND_II"], "JAN") == "PIDILITIND _I"
+    assert match_mt_symbol("PIDILITIND", ["PIDILITIND _I"], "JAN") == "PIDILITIND _I"
+    assert match_mt_symbol("PIDILITIND", ["PIDILITIND _I", "PIDILITIND_II"], "JAN") is None  # two candidates
     assert match_mt_symbol("MPHASIS", ["MPHASIS_I"], "JAN") == "MPHASIS_I"
-    assert match_mt_symbol("MPHASIS", ["MPHASIS _II"], "JAN") is None
+    assert match_mt_symbol("MPHASIS", ["MPHASIS _II"], "JAN") == "MPHASIS _II"  # only candidate
+
+
+def test_any_suffix_matches_when_it_is_the_only_candidate():
+    from desk.matching import name_match
+    assert name_match("XYZ", ["XYZ.NS"]) == "XYZ.NS"
+    assert name_match("XYZ", ["XYZ-EQ"]) == "XYZ-EQ"
+    assert name_match("XYZ", ["XYZ _I"]) == "XYZ _I"
+
+
+def test_ambiguous_suffixes_are_not_picked_automatically():
+    from desk.matching import name_match
+    assert name_match("ABB", ["ABB/01", "ABB/02"]) is None
+    assert name_match("ABB", ["ABB _I", "ABB _II"]) is None
+    assert name_match("ABB", ["ABB", "ABB/01"]) == "ABB"   # exact name wins
+
+
+def test_symbols_with_a_month_are_never_plain_matches():
+    from desk.matching import name_match
+    assert name_match("ABB", ["ABBDEC"]) is None
+    assert name_match("LEAD", ["LEADDEC26"]) is None

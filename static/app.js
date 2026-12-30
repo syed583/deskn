@@ -371,12 +371,17 @@ function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 // MT5 contracts for one ODIN stock, from every loaded account. Each entry keeps its account.
 function contractsFor(sym) {
   const re = new RegExp("^" + escRe(sym) + "[-_ ]?" + MONTH_RE + "\\d{0,2}$", "i");
-  const plain = new RegExp("^" + escRe(sym) + "( ?_I|/01)?$", "i");   // plain name, same as matcher
-  return mtEntries.filter((e) => re.test(e.sym) || (!mtMonth(e.sym) && plain.test(e.sym)));
+  // Plain names (no month) whose front name is this stock, whatever the suffix. Same rule as the server.
+  return mtEntries.filter((e) => re.test(e.sym) || (!mtMonth(e.sym) && baseName(e.sym) === sym));
+}
+// Front name of a broker symbol: PIDILITIND _I -> PIDILITIND, ABB/01 -> ABB. Same as the server.
+function baseName(s) {
+  const m = /^[A-Z0-9&]+/.exec((s || "").trim().toUpperCase());
+  return m ? m[0] : "";
 }
 // A plain-name contract (ABB or ABB/01) with no month: shown under "Only JAN" too.
 function isPlainName(sym) {
-  return !mtMonth(sym) && odinSymbols.includes(sym.trim().toUpperCase().replace(/( ?_I|\/01)$/, ""));
+  return !mtMonth(sym) && odinSymbols.includes(baseName(sym));
 }
 function defaultContract(sym) {
   return contractsFor(sym).find((e) => mtMonth(e.sym) === selMonth()) || null;
