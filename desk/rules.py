@@ -88,6 +88,20 @@ class LockBook:
     def allows(self, side: str, symbol: str, account: str, now: float) -> bool:
         return side == "BUY" or self.sell_blocked(symbol, account, now) <= 0
 
+    def export(self, now: float) -> list[list]:
+        """[symbol, account, expires_at_epoch] for timers still running."""
+        return [[s, a, until] for (s, a), until in self._until.items() if until > now]
+
+    def load(self, rows: list, now: float) -> None:
+        """Restore saved timers. Expired ones are dropped."""
+        for row in rows or []:
+            try:
+                sym, acct, until = str(row[0]), str(row[1]), float(row[2])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if until > now:
+                self._until[(sym, acct)] = until
+
 
 class CooldownBook:
     """Per-account cool-down: after a trade on a stock, the next trade for

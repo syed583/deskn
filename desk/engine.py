@@ -271,6 +271,8 @@ class Desk:
                 self.pairs[row["id"]] = Pair(**row)
             except (TypeError, KeyError):
                 continue
+        # Minutes locks survive a restart: a SELL stays blocked until the saved time.
+        self.locks.load(data.get("locks", []), self.now())
 
     def save_state(self) -> None:
         if not self.state_file:
@@ -284,7 +286,8 @@ class Desk:
             self._saved_cooldowns.update({a.id: a.cooldown_s for a in self.accounts.values()})
             data[self.mode] = {"interval_ms": self.interval_ms,
                                "cooldowns": self._saved_cooldowns,
-                               "pairs": [p.saved() for p in self.pairs.values()]}
+                               "pairs": [p.saved() for p in self.pairs.values()],
+                               "locks": self.locks.export(self.now())}
             self.state_file.write_text(json.dumps(data, indent=1), encoding="utf-8")
         except OSError:
             pass
@@ -849,6 +852,7 @@ class Desk:
             if side == "BUY" and filled:
                 # The lock starts only on a confirmed fill in this account.
                 self.locks.start(p.odin_symbol, acct.id, p.minutes, self.now())
+                self.save_state()
         except MTError as exc:
             self._record(p, acct, side, price, status="FAILED", error=str(exc))
             p.last_action = f"{side} failed"

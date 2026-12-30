@@ -590,3 +590,30 @@ def test_close_partial_volume_and_investor_and_demo_refused():
         raise AssertionError("investor close allowed")
     except Exception as exc:
         assert "read-only" in str(exc)
+
+
+def test_minutes_lock_survives_restart(tmp_path):
+    from desk.engine import Desk
+    from desk.config import Settings
+    clock = Clock()
+    state = tmp_path / "desk_state.json"
+    desk = Desk(Settings(mode="live", orders_enabled=False, mt_password=SECRET),
+                mt=FakeMT(), now=clock, state_file=state)
+    desk.locks.start("MANAPPURAM", "a1", 20, clock())
+    desk.save_state()
+    again = Desk(Settings(mode="live", orders_enabled=False, mt_password=SECRET),
+                 mt=FakeMT(), now=clock, state_file=state)
+    assert again.locks.sell_blocked("MANAPPURAM", "a1", clock()) > 0
+    clock.t += 21 * 60
+    assert again.locks.sell_blocked("MANAPPURAM", "a1", clock()) == 0
+
+
+def test_expired_lock_is_not_restored(tmp_path):
+    from desk.engine import Desk
+    from desk.config import Settings
+    clock = Clock()
+    state = tmp_path / "desk_state.json"
+    state.write_text('{"live": {"locks": [["ABB", "a1", 1.0]]}}', encoding="utf-8")
+    desk = Desk(Settings(mode="live", orders_enabled=False, mt_password=SECRET),
+                mt=FakeMT(), now=clock, state_file=state)
+    assert desk.locks.sell_blocked("ABB", "a1", clock()) == 0
