@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from collections import deque
@@ -258,10 +259,17 @@ class Desk:
     def _load_state(self) -> None:
         if not self.state_file or not self.state_file.is_file():
             return
-        try:
-            data = json.loads(self.state_file.read_text(encoding="utf-8")).get(self.mode, {})
-        except (OSError, ValueError, AttributeError):
-            return
+        data = self._read_state_file(self.state_file)
+        if data is None:
+            # Main file unreadable: fall back to the last good copy, and say so.
+            backup = self.state_file.with_suffix(".json.bak")
+            data = self._read_state_file(backup) if backup.is_file() else None
+            if data is None:
+                self.add_log("ERR", "", "Saved cards file is unreadable and no backup exists. "
+                             "Cards were NOT loaded. Do not Remove anything; check data/desk_state.json.")
+                return
+            self.add_log("WARN", "", "Saved cards file was unreadable: loaded the backup copy.")
+        data = data.get(self.mode, {})
         self.interval_ms = int(min(5000, max(250, data.get("interval_ms", 1000))))
         self._saved_cooldowns = {k: int(v) for k, v in data.get("cooldowns", {}).items()}
         for acct in self.accounts.values():
@@ -274,21 +282,32 @@ class Desk:
         # Minutes locks survive a restart: a SELL stays blocked until the saved time.
         self.locks.load(data.get("locks", []), self.now())
 
+    @staticmethod
+    def _read_state_file(path: Path) -> dict | None:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
     def save_state(self) -> None:
+        """Write atomically: a temp file, then replace. The last good copy is kept as .bak,
+        so a crash or power cut during a save cannot lose the cards."""
         if not self.state_file:
             return
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                data = json.loads(self.state_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                data = {}
+            data = self._read_state_file(self.state_file) or {}
             self._saved_cooldowns.update({a.id: a.cooldown_s for a in self.accounts.values()})
             data[self.mode] = {"interval_ms": self.interval_ms,
                                "cooldowns": self._saved_cooldowns,
                                "pairs": [p.saved() for p in self.pairs.values()],
                                "locks": self.locks.export(self.now())}
-            self.state_file.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            tmp = self.state_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            if self.state_file.is_file():
+                os.replace(self.state_file, self.state_file.with_suffix(".json.bak"))
+            os.replace(tmp, self.state_file)
         except OSError:
             pass
 

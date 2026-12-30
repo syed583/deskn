@@ -617,3 +617,22 @@ def test_expired_lock_is_not_restored(tmp_path):
     desk = Desk(Settings(mode="live", orders_enabled=False, mt_password=SECRET),
                 mt=FakeMT(), now=clock, state_file=state)
     assert desk.locks.sell_blocked("ABB", "a1", clock()) == 0
+
+
+def test_cards_survive_a_corrupt_state_file_via_backup(tmp_path):
+    from desk.engine import Desk
+    from desk.config import Settings
+    clock = Clock()
+    state = tmp_path / "desk_state.json"
+    desk = Desk(Settings(mode="live", orders_enabled=False, mt_password=SECRET),
+                mt=FakeMT(), now=clock, state_file=state)
+    desk.accounts["a1"] = Account(id="a1", name="Acct 1", login="111", server="Srv", token="t")
+    desk._futures, desk.token_map = {"MANAPPURAM": {"DEC26": "1"}}, {"MANAPPURAM": "1"}
+    desk.add_pairs(["MANAPPURAM"], "a1", "MANAPPURAMDEC", "DEC")
+    desk.save_state()
+    desk.save_state()                       # second save keeps the first as .bak
+    state.write_text("{ broken", encoding="utf-8")
+    again = Desk(Settings(mode="live", orders_enabled=False, mt_password=SECRET),
+                 mt=FakeMT(), now=clock, state_file=state)
+    assert len(again.pairs) == 1
+    assert any("loaded the backup" in e["message"] for e in again.logs)
