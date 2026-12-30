@@ -453,6 +453,59 @@ class Desk:
                      "They do not trade until Auto trading is turned ON.")
         return added
 
+    async def reconnect_account(self, account_id: str, password: str,
+                                proxy: dict | None = None) -> Account:
+        """Reconnect an existing account with the same login and server. Its cards,
+        timers and Auto flag stay. The password is used once and never stored.
+        If the new connection fails, the account is left exactly as it was."""
+        acct = self.accounts.get(account_id)
+        if not acct:
+            raise DeskError("Unknown account.")
+        if not password:
+            raise DeskError("Type the MT5 password to reconnect.")
+        new_proxy = None
+        if proxy:
+            if not proxy.get("host") or not str(proxy.get("port", "")).isdigit():
+                raise DeskError("Proxy needs a host and a port number.")
+            if not 1 <= int(proxy["port"]) <= 65535:
+                raise DeskError("Proxy port must be 1-65535.")
+            new_proxy = {"host": proxy["host"].strip(), "port": int(proxy["port"]),
+                         "user": (proxy.get("user") or "").strip()}
+        if self.mode == "demo":
+            acct.proxy = new_proxy
+            self.add_log("OK", "", f"{acct.name} reconnected (demo)")
+            return acct
+        try:
+            if new_proxy:
+                token = await self.mt.connect_ex_proxy(
+                    acct.login, password, acct.server, new_proxy["host"], new_proxy["port"],
+                    new_proxy["user"], (proxy.get("password") or ""))
+            elif ":" in acct.server:
+                host, port = acct.server.rsplit(":", 1)
+                token = await self.mt.connect(acct.login, password, host, int(port))
+            else:
+                token = await self.mt.connect_ex(acct.login, password, acct.server)
+            summary = await self.mt.account_summary(token)
+        except (MTError, ValueError) as exc:
+            self.add_log("ERR", "", f"Reconnect failed for {acct.name}: {exc}. "
+                         "Cards kept; the old session was not changed.")
+            raise DeskError(f"Reconnect failed: {exc}") from None
+        old_token = acct.token
+        acct.token = token
+        acct.proxy = new_proxy
+        acct.currency = str(summary.get("currency") or acct.currency)
+        acct.symbols = None                       # reload the symbol list on the new session
+        acct.connected = True
+        acct.auto = False                         # a new session starts with Auto OFF; you turn it ON
+        if old_token and old_token != token:
+            try:
+                await self.mt.disconnect(old_token)
+            except MTError:
+                pass
+        self.add_log("OK", "", f"{acct.name} reconnected (Auto OFF)"
+                     f"{' via SOCKS5 proxy ' + new_proxy['host'] if new_proxy else ''}. Cards kept.")
+        return acct
+
     async def remove_account(self, account_id: str) -> dict:
         acct = self.accounts.pop(account_id, None)
         if not acct:

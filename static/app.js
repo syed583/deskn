@@ -560,12 +560,47 @@ function drawAccounts() {
     autoBtn.disabled = !!a.investor;   // set as a property: an attribute would stay "disabled" even when false
     const posBtn = h("button", { class: "btn", text: "Positions", title: "Open positions and Close",
       onclick: () => openPositions(a) });
+    // Reconnect keeps the cards and timers. The password is typed here, sent once, never stored.
+    const rcBox = h("div", { class: "hidden" });
+    const rcBtn = h("button", { class: "btn", text: "Reconnect", title: "Reconnect this account (keeps cards)",
+      onclick: () => rcBox.classList.toggle("hidden") });
+    const pw = h("input", { class: "input", type: "password", placeholder: "MT5 password", autocomplete: "new-password" });
+    const useProxy = h("input", { type: "checkbox" });
+    const pHost = h("input", { class: "input", placeholder: "Proxy host (ip / dns)" });
+    const pPort = h("input", { class: "input narrow", placeholder: "Port", type: "number", min: "1", max: "65535" });
+    const pUser = h("input", { class: "input", placeholder: "Proxy username (optional)", autocomplete: "off" });
+    const pPass = h("input", { class: "input", type: "password", placeholder: "Proxy password (optional)", autocomplete: "new-password" });
+    const proxyBox = h("div", { class: "hidden" }, h("div", { class: "toolbar" }, pHost, pPort), h("div", { class: "toolbar" }, pUser, pPass));
+    useProxy.addEventListener("change", () => proxyBox.classList.toggle("hidden", !useProxy.checked));
+    const rcMsg = h("span", { class: "msg" });
+    const rcGo = h("button", { class: "btn btn-green", text: "Reconnect with password",
+      onclick: async () => {
+        if (!pw.value) { rcMsg.textContent = "Type the MT5 password."; return; }
+        const body = { password: pw.value };
+        if (useProxy.checked) {
+          body.proxy_host = pHost.value.trim();
+          body.proxy_port = Number(pPort.value || 0);
+          body.proxy_user = pUser.value.trim();
+          body.proxy_password = pPass.value;
+        }
+        rcMsg.textContent = "Connecting…";
+        try {
+          await api("POST", `/api/accounts/${encodeURIComponent(a.id)}/reconnect`, body);
+          pw.value = ""; pPass.value = "";
+          rcMsg.textContent = "Reconnected. Cards kept. Auto is OFF for this account; turn it ON yourself.";
+          setTimeout(drawAccounts, 300);
+        } catch (e) { rcMsg.textContent = e.message; }
+        finally { pw.value = ""; pPass.value = ""; body.password = ""; }
+      } });
+    rcBox.replaceChildren(h("div", { class: "set-help", text: "Reconnect with the same login and server. Cards, timers and Auto stay. Auto turns OFF." }),
+      h("div", { class: "toolbar" }, pw, h("label", { class: "chk" }, useProxy, " Use SOCKS5 proxy")), proxyBox,
+      h("div", { class: "toolbar" }, rcGo, h("span", { class: "spacer" }), rcMsg));
     return h("div", { class: "acct" },
       h("div", { class: "acct-top" },
         h("span", { class: "acct-name", text: a.name }),
         h("span", { class: "pill", text: a.connected ? "CONNECTED" : "OFFLINE" }),
         a.investor ? h("span", { class: "pill ro", text: "INVESTOR · READ-ONLY" }) : "",
-        h("span", { class: "spacer" }), cd, autoBtn, posBtn, holdBtn,
+        h("span", { class: "spacer" }), cd, autoBtn, posBtn, holdBtn, rcBtn,
         h("button", { class: "btn btn-red", text: "Disconnect", onclick: async () => {
           const cards = state ? state.pairs.filter((p) => p.account_id === a.id) : [];
           const stocks = new Set(cards.map((p) => p.odin_symbol)).size;
@@ -575,7 +610,7 @@ function drawAccounts() {
         } })),
       h("div", { class: "acct-sub", text: `#${a.login} · ${a.server}${a.currency ? " · " + a.currency : ""}`
         + (a.proxy ? ` · SOCKS5 ${a.proxy.host}:${a.proxy.port}` : "") }),
-      holdBox);
+      holdBox, rcBox);
   }));
 }
 // ---- Positions per account (Close is confirmed and sends a real order) --------

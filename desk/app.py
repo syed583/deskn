@@ -401,6 +401,22 @@ def create_app(desk: Desk | None = None, settings: Settings | None = None) -> Fa
     async def account_close(account_id: str, ticket: int, body: CloseIn):
         return await d.close_position(account_id, ticket, body.volume)
 
+    class ReconnectIn(BaseModel):
+        password: str = Field(min_length=1, max_length=256)
+        proxy_host: str = Field(default="", max_length=255)
+        proxy_port: int = Field(default=0, ge=0, le=65535)
+        proxy_user: str = Field(default="", max_length=128)
+        proxy_password: str = Field(default="", max_length=256)
+
+    @app.post("/api/accounts/{account_id}/reconnect")
+    async def account_reconnect(account_id: str, body: ReconnectIn):
+        proxy = None
+        if body.proxy_host:
+            proxy = {"host": body.proxy_host, "port": body.proxy_port,
+                     "user": body.proxy_user, "password": body.proxy_password}
+        acct = await d.reconnect_account(account_id, body.password, proxy)
+        return acct.public()
+
     @app.get("/api/accounts/{account_id}/holdings")
     async def account_holdings(account_id: str):
         return {"holdings": await d.holdings(account_id)}

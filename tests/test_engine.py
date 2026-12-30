@@ -665,3 +665,24 @@ def test_connect_adds_plain_name_cards_on_a_stock_only_account():
     new = [p for p in desk.pairs.values() if p.id not in before]
     assert added == 1 and new[0].mt_symbol == "ABB/01"
     assert desk.expiry_problem(new[0]) is None   # a plain-name card is not blocked
+
+
+def test_reconnect_keeps_cards_and_turns_auto_off():
+    import asyncio
+    desk, mt, clock, pair = live_desk()
+    desk.accounts["a1"].auto = True
+    asyncio.run(desk.reconnect_account("a1", "pw-typed", None))
+    assert desk.accounts["a1"].auto is False
+    assert pair.id in desk.pairs and ("111", "Srv") in desk.mt.connects
+
+
+def test_failed_reconnect_changes_nothing():
+    import asyncio
+    desk, mt, clock, pair = live_desk(fail="ConnectEx")
+    old = desk.accounts["a1"].token
+    try:
+        asyncio.run(desk.reconnect_account("a1", "pw-typed", None))
+        raise AssertionError("reconnect should fail")
+    except Exception:
+        pass
+    assert desk.accounts["a1"].token == old and pair.id in desk.pairs
