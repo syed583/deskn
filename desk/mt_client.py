@@ -31,10 +31,16 @@ _NOT_FILLED_STATES = {2, 5, 6}
 
 
 class MTError(Exception):
-    def __init__(self, message: str, code: Any = None):
+    """kind: "timeout" (no answer in time), "gateway" (HTTP 502/503/504),
+    "network" (could not reach the bridge), "bridge" (the bridge answered with an error,
+    or any other HTTP status). status is the HTTP status when there was one."""
+    def __init__(self, message: str, code: Any = None, kind: str = "bridge",
+                 status: int | None = None):
         super().__init__(message)
         self.message = message
         self.code = code
+        self.kind = kind
+        self.status = status
 
     def __str__(self) -> str:
         return f"{self.message} (code {self.code})" if self.code not in (None, "") else self.message
@@ -87,10 +93,14 @@ class MTClient:
             if timeout is not None:
                 kwargs["timeout"] = timeout
             resp = await self._http.get(self.base_url + path, **kwargs)
+        except httpx.TimeoutException as exc:
+            raise MTError(f"network error calling {path}: {type(exc).__name__}",
+                          kind="timeout") from None
         except httpx.HTTPError as exc:
             # `from None`: the original exception carries the URL (with the
             # password on connect calls). Keep only the error type.
-            raise MTError(f"network error calling {path}: {type(exc).__name__}") from None
+            raise MTError(f"network error calling {path}: {type(exc).__name__}",
+                          kind="network") from None
         text = resp.text
         try:
             data = json.loads(text)
@@ -101,9 +111,12 @@ class MTClient:
                 raise MTError(str(data.get("message") or "MT API error"), data.get("code"))
             raise MTError(str(data) or "MT API error")
         if resp.status_code != 200:
+            if resp.status_code in (502, 503, 504):
+                raise MTError(f"HTTP {resp.status_code} from {path}", kind="gateway",
+                              status=resp.status_code)
             hint = " (MT API key missing or wrong: check MT_API_KEY in .env, then restart Desk)" \
                 if resp.status_code == 401 else ""
-            raise MTError(f"HTTP {resp.status_code} from {path}{hint}")
+            raise MTError(f"HTTP {resp.status_code} from {path}{hint}", status=resp.status_code)
         return data
 
     # ---- session -------------------------------------------------------

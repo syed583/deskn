@@ -35,6 +35,26 @@ class Quote:
     ts: float
 
 
+def login_error_text(exc: Exception) -> str:
+    """One message per failure kind, used in the page and in the log.
+    The password is never part of these messages."""
+    kind = getattr(exc, "kind", "bridge")
+    status = getattr(exc, "status", None)
+    if kind == "timeout":
+        return "ConnectEx timed out. The bridge or Lotus server did not respond."
+    if kind == "gateway":
+        return f"ConnectEx HTTP {status}. The bridge or Lotus server did not respond."
+    if kind == "network":
+        return "Could not reach the MT API bridge from this PC. Check the internet connection and try again."
+    # The bridge answered with an error. The bridge and the broker both report this way,
+    # and the reply does not say which one refused, so the message says so.
+    msg = getattr(exc, "message", None) or str(exc)
+    code = getattr(exc, "code", None)
+    extra = f" (code {code})" if code not in (None, "") else ""
+    return (f"Login refused by the bridge reply: {msg}{extra}. "
+            "The reply does not say whether the broker or the bridge refused it.")
+
+
 @dataclass
 class Account:
     id: str
@@ -417,8 +437,9 @@ class Desk:
                 summary = await self.mt.account_summary(acct.token)
                 acct.currency = str(summary.get("currency") or "")
             except (MTError, ValueError) as exc:
-                self.add_log("ERR", "", f"MT connect failed for {acct.name}: {exc}")
-                raise DeskError(f"MT connect failed: {exc}") from None
+                text = login_error_text(exc)
+                self.add_log("ERR", "", f"Connect failed for {acct.name}: {text}")
+                raise DeskError(text) from None
         self.accounts[acct_id] = acct
         self.add_log("OK", "", f"MT5 account connected: {acct.name}"
                                f"{' (investor, read-only)' if acct.investor else ''}"
@@ -487,9 +508,10 @@ class Desk:
                 token = await self.mt.connect_ex(acct.login, password, acct.server)
             summary = await self.mt.account_summary(token)
         except (MTError, ValueError) as exc:
-            self.add_log("ERR", "", f"Reconnect failed for {acct.name}: {exc}. "
+            text = login_error_text(exc)
+            self.add_log("ERR", "", f"Reconnect failed for {acct.name}: {text} "
                          "Cards kept; the old session was not changed.")
-            raise DeskError(f"Reconnect failed: {exc}") from None
+            raise DeskError(text) from None
         old_token = acct.token
         acct.token = token
         acct.proxy = new_proxy

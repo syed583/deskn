@@ -686,3 +686,49 @@ def test_failed_reconnect_changes_nothing():
     except Exception:
         pass
     assert desk.accounts["a1"].token == old and pair.id in desk.pairs
+
+
+def _bridge_with(handler):
+    import httpx
+    from desk.mt_client import MTClient
+    return MTClient("https://bridge.example", http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+def test_login_failure_kinds_from_the_bridge_client():
+    import asyncio, httpx
+    from desk.engine import login_error_text
+    from desk.mt_client import MTError
+
+    def timeout(req):
+        raise httpx.ReadTimeout("slow", request=req)
+
+    def gateway(req):
+        return httpx.Response(504, text="Gateway Timeout")
+
+    def refused_reply(req):
+        return httpx.Response(201, json={"message": "Invalid account", "code": 10013})
+
+    def unreachable(req):
+        raise httpx.ConnectError("no route", request=req)
+
+    cases = {"timeout": timeout, "gateway": gateway, "bridge": refused_reply, "network": unreachable}
+    kinds = {}
+    for name, handler in cases.items():
+        client = _bridge_with(handler)
+        try:
+            asyncio.run(client.connect_ex("12345", "pw-never-shown", "LotusFx-Live"))
+            raise AssertionError("expected failure")
+        except MTError as exc:
+            kinds[name] = exc.kind
+            assert "pw-never-shown" not in login_error_text(exc)
+    assert kinds == {"timeout": "timeout", "gateway": "gateway", "bridge": "bridge", "network": "network"}
+
+
+def test_login_messages_name_the_case():
+    from desk.engine import login_error_text
+    from desk.mt_client import MTError
+    assert login_error_text(MTError("x", kind="gateway", status=504)) == \
+        "ConnectEx HTTP 504. The bridge or Lotus server did not respond."
+    assert "timed out" in login_error_text(MTError("x", kind="timeout"))
+    assert "Invalid account" in login_error_text(MTError("Invalid account", code=10013, kind="bridge"))
+    assert "does not say whether the broker or the bridge" in login_error_text(MTError("Invalid account", kind="bridge"))
