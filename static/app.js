@@ -412,7 +412,14 @@ function drawMt() {
     .filter((e) => !onlyExpiry || mtMonth(e.sym) === selMonth())
     .slice(0, 400);
   $("mtList").replaceChildren(...rows.map((e) => entryRow(e)));
-  $("mtExpiryLabel").textContent = `Only ${selMonth()} contracts`;
+  if (!rows.length) {
+    const msg = !mtEntries.length
+      ? "No symbols loaded for the chosen account(s). Check the account is connected, then reopen Add Stock."
+      : `The chosen account(s) have ${mtEntries.length} symbols, but none contains ${selMonth()}. `
+        + "Untick \"Only " + selMonth() + " contracts\" to see them all.";
+    $("mtList").replaceChildren(h("div", { class: "empty", text: msg }));
+  }
+  $("mtExpiryLabel").textContent = `Only ${selMonth()} contracts (${mtEntries.length} symbols loaded)`;
   $("mtHint").textContent = odinPicked.size > 1 || !mtPicked
     ? `Each ODIN symbol is matched to its ${selMonth()} contract automatically (ABB -> ABB${selMonth()}).`
     : `Selected: ${mtPicked.sym} (${mtPicked.name}) for ${[...odinPicked][0]}.`;
