@@ -371,7 +371,12 @@ function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 // MT5 contracts for one ODIN stock, from every loaded account. Each entry keeps its account.
 function contractsFor(sym) {
   const re = new RegExp("^" + escRe(sym) + "[-_ ]?" + MONTH_RE + "\\d{0,2}$", "i");
-  return mtEntries.filter((e) => re.test(e.sym));
+  const plain = new RegExp("^" + escRe(sym) + "(/01)?$", "i");   // plain name, same as matcher
+  return mtEntries.filter((e) => re.test(e.sym) || (!mtMonth(e.sym) && plain.test(e.sym)));
+}
+// A plain-name contract (ABB or ABB/01) with no month: shown under "Only JAN" too.
+function isPlainName(sym) {
+  return !mtMonth(sym) && odinSymbols.includes(sym.trim().toUpperCase().replace(/\/01$/, ""));
 }
 function defaultContract(sym) {
   return contractsFor(sym).find((e) => mtMonth(e.sym) === selMonth()) || null;
@@ -419,7 +424,7 @@ function drawMt() {
   const onlyExpiry = $("mtExpiry").checked;
   const rows = mtEntries
     .filter((e) => e.sym.toUpperCase().includes(f))
-    .filter((e) => !onlyExpiry || mtMonth(e.sym) === selMonth())
+    .filter((e) => !onlyExpiry || mtMonth(e.sym) === selMonth() || isPlainName(e.sym))
     .slice(0, 400);
   $("mtList").replaceChildren(...rows.map((e) => entryRow(e)));
   if (!rows.length) {

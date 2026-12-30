@@ -636,3 +636,32 @@ def test_cards_survive_a_corrupt_state_file_via_backup(tmp_path):
                  mt=FakeMT(), now=clock, state_file=state)
     assert len(again.pairs) == 1
     assert any("loaded the backup" in e["message"] for e in again.logs)
+
+
+def test_plain_name_match_only_for_plain_or_slash01():
+    from desk.matching import match_mt_symbol, name_match
+    assert match_mt_symbol("ABB", ["ABB/01", "ABBJAN"], "JAN") == "ABBJAN"   # month wins
+    assert match_mt_symbol("ABB", ["ABB/01", "ABBDEC"], "JAN") == "ABB/01"  # plain name
+    assert match_mt_symbol("ABB", ["ABB/02"], "JAN") is None                # not /01
+    assert match_mt_symbol("ABB", ["ABBDEC"], "JAN") is None                # other month
+    assert name_match("ABB", ["ABB"]) == "ABB"
+
+
+def test_connect_adds_plain_name_cards_on_a_stock_only_account():
+    import asyncio
+    from desk.engine import Desk
+    from desk.config import Settings
+    clock = Clock()
+    desk = Desk(Settings(mode="live", orders_enabled=False, expiry="JAN", mt_password=SECRET),
+                mt=FakeMT(), now=clock, state_file=None)
+    desk.accounts["a1"] = Account(id="a1", name="Acct 1", login="111", server="Srv", token="t")
+    desk._futures = {"ABB": {"JAN27": "54753"}}
+    desk.token_map = {"ABB": "54753"}
+    desk.odin_connected = True
+    acct = desk.accounts["a1"]
+    acct.symbols = ["ABB/01", "ADANIENSOL/01"]
+    before = dict(desk.pairs)
+    added = asyncio.run(desk.auto_add_current_month(acct))
+    new = [p for p in desk.pairs.values() if p.id not in before]
+    assert added == 1 and new[0].mt_symbol == "ABB/01"
+    assert desk.expiry_problem(new[0]) is None   # a plain-name card is not blocked

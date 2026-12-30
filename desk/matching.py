@@ -22,12 +22,28 @@ def expiry_symbol(odin_symbol: str, expiry: str) -> str:
     return odin_symbol.strip().upper() + expiry.strip().upper()
 
 
+def name_match(odin_symbol: str, mt_symbols: list[str]) -> str | None:
+    """Plain-name match for brokers whose stock symbols have no month: ABB -> ABB or ABB/01.
+    A symbol with a month (ABBJAN, ABBDEC) is never used here, and ABB/02 is not ABB/01."""
+    want = odin_symbol.strip().upper()
+    exact = slashed = None
+    for s in mt_symbols:
+        u = s.strip().upper()
+        if mt_month(u):
+            continue
+        if u == want and exact is None:
+            exact = s
+        elif re.fullmatch(re.escape(want) + r"/01", u) and slashed is None:
+            slashed = s
+    return exact or slashed
+
+
 def match_mt_symbol(odin_symbol: str, mt_symbols: list[str], expiry: str) -> str | None:
-    """The MT5 symbol for this ODIN symbol in the expiry month, or None.
-    Exact match only, so ABB never matches ABBDEC on a different contract."""
+    """The MT5 symbol for this ODIN symbol: the expiry-month contract first, else a
+    plain-name match (ABB or ABB/01). Exact names only, so ABB never matches ABBDEC."""
     want = expiry_symbol(odin_symbol, expiry)
     by_upper = {s.upper(): s for s in mt_symbols}
-    return by_upper.get(want)
+    return by_upper.get(want) or name_match(odin_symbol, mt_symbols)
 
 
 def match_all(odin_symbols: list[str], mt_symbols: list[str], expiry: str) -> tuple[dict[str, str], list[str]]:
