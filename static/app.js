@@ -610,6 +610,7 @@ function drawAccounts() {
         } })),
       h("div", { class: "acct-sub", text: `#${a.login} · ${a.server}${a.currency ? " · " + a.currency : ""}`
         + (a.proxy ? ` · SOCKS5 ${a.proxy.host}:${a.proxy.port}` : "") }),
+      a.reason ? h("div", { class: "msg", text: "OFFLINE: " + a.reason }) : "",
       holdBox, rcBox);
   }));
 }

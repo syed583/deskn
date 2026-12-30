@@ -676,16 +676,29 @@ def test_reconnect_keeps_cards_and_turns_auto_off():
     assert pair.id in desk.pairs and ("111", "Srv") in desk.mt.connects
 
 
-def test_failed_reconnect_changes_nothing():
+def test_failed_reconnect_marks_offline_and_keeps_cards():
     import asyncio
-    desk, mt, clock, pair = live_desk(fail="ConnectEx")
-    old = desk.accounts["a1"].token
+    from desk.mt_client import MTError as _E
+
+    class LoginDown(FakeMT):
+        async def connect_ex(self, user, password, server):
+            raise _E("HTTP 504 from /ConnectEx", kind="gateway", status=504)
+
+    desk, mt, clock, pair = live_desk()
+    desk.mt = LoginDown()
+    desk.accounts["a1"].auto = True
+    raised = False
     try:
         asyncio.run(desk.reconnect_account("a1", "pw-typed", None))
-        raise AssertionError("reconnect should fail")
-    except Exception:
-        pass
-    assert desk.accounts["a1"].token == old and pair.id in desk.pairs
+    except Exception as exc:
+        raised = "ConnectEx HTTP 504" in str(exc)
+    assert raised, "reconnect must fail with the gateway message"
+    acct = desk.accounts["a1"]
+    assert acct.connected is False and acct.token == "" and acct.auto is False
+    assert acct.reason and "OFFLINE" not in acct.reason
+    assert acct.public()["reason"] == acct.reason
+    assert pair.id in desk.pairs
+    assert desk._evaluate(pair, clock()) is None      # an OFFLINE account does not trade
 
 
 def _bridge_with(handler):

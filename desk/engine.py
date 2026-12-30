@@ -66,6 +66,7 @@ class Account:
     connected: bool = True
     currency: str = ""
     proxy: dict | None = None                      # {host, port, user}; no proxy password
+    reason: str = ""                               # why the account is OFFLINE (last login failure)
     token: str = field(default="", repr=False)     # session token; server-side only
     symbols: list[str] | None = field(default=None, repr=False)
     auto: bool = False                             # per-account Auto; never saved, starts OFF
@@ -75,7 +76,7 @@ class Account:
         return {"id": self.id, "name": self.name, "login": self.login,
                 "server": self.server, "investor": self.investor,
                 "cooldown_s": self.cooldown_s, "connected": self.connected,
-                "currency": self.currency, "auto": self.auto,
+                "currency": self.currency, "auto": self.auto, "reason": self.reason,
                 "proxy": ({"host": self.proxy["host"], "port": self.proxy["port"],
                            "user": self.proxy.get("user", "")} if self.proxy else None)}
 
@@ -508,9 +509,18 @@ class Desk:
                 token = await self.mt.connect_ex(acct.login, password, acct.server)
             summary = await self.mt.account_summary(token)
         except (MTError, ValueError) as exc:
+            # A failed login means this account is OFFLINE: no trades, no quotes,
+            # until a login succeeds. Its cards and timers are kept.
             text = login_error_text(exc)
-            self.add_log("ERR", "", f"Reconnect failed for {acct.name}: {text} "
-                         "Cards kept; the old session was not changed.")
+            old_token = acct.token
+            acct.connected, acct.token, acct.auto = False, "", False
+            acct.reason = text
+            if old_token:
+                try:
+                    await self.mt.disconnect(old_token)
+                except MTError:
+                    pass
+            self.add_log("ERR", "", f"{acct.name} is OFFLINE: {text} Cards kept.")
             raise DeskError(text) from None
         old_token = acct.token
         acct.token = token
@@ -518,6 +528,7 @@ class Desk:
         acct.currency = str(summary.get("currency") or acct.currency)
         acct.symbols = None                       # reload the symbol list on the new session
         acct.connected = True
+        acct.reason = ""
         acct.auto = False                         # a new session starts with Auto OFF; you turn it ON
         if old_token and old_token != token:
             try:
