@@ -745,3 +745,25 @@ def test_login_messages_name_the_case():
     assert "timed out" in login_error_text(MTError("x", kind="timeout"))
     assert "Invalid account" in login_error_text(MTError("Invalid account", code=10013, kind="bridge"))
     assert "does not say whether the broker or the bridge" in login_error_text(MTError("Invalid account", kind="bridge"))
+
+
+def test_slow_broker_does_not_hold_up_the_loop():
+    import asyncio, time
+    from desk.mt_client import MTError as _E
+
+    class SlowBroker(FakeMT):
+        async def get_quote_many(self, token, symbols, timeout=None):
+            await asyncio.sleep(2)
+            raise _E("slow", kind="timeout")
+
+    async def scenario():
+        desk, mt, clock, pair = live_desk()
+        desk.mt = SlowBroker()
+        desk.background_quotes = True
+        t0 = time.monotonic()
+        await desk.tick(wait_orders=False)
+        elapsed = time.monotonic() - t0
+        for t in desk._quote_tasks.values():
+            t.cancel()
+        return elapsed
+    assert asyncio.run(scenario()) < 1.0

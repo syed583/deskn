@@ -123,6 +123,8 @@ class Desk:
         self.odin_quotes: dict[str, Quote] = {}
         self.mt_quotes: dict[tuple[str, str], Quote] = {}
         self.locks = rules.LockBook()
+        self.background_quotes = False            # True while run() is active (live)
+        self._quote_tasks: dict[str, asyncio.Task] = {}
         self.cooldowns = rules.CooldownBook()
         self.logs: deque[dict] = deque(maxlen=2000)
         self._log_id = 0
@@ -803,6 +805,9 @@ class Desk:
         task.add_done_callback(self._tasks.discard)
 
     async def run(self) -> None:
+        # Live: each account polls its own prices in the background, so one slow
+        # broker cannot hold up the screen or the other accounts.
+        self.background_quotes = True
         while True:
             try:
                 await self.tick(wait_orders=False)
@@ -838,6 +843,9 @@ class Desk:
                     b, a, l = self.sim.mt_quote(p.account_id, p.mt_symbol)
                     self.mt_quotes[(p.account_id, p.mt_symbol)] = Quote(b, a, l, now)
             return
+        if self.background_quotes:
+            self._ensure_quote_tasks()
+            return
         wanted: dict[str, set[str]] = {}
         for p in self.pairs.values():
             acct = self.accounts.get(p.account_id)
@@ -846,6 +854,25 @@ class Desk:
         if wanted:
             await asyncio.gather(*(self._poll_account(self.accounts[a], sorted(s))
                                    for a, s in wanted.items()))
+
+    def _ensure_quote_tasks(self) -> None:
+        for acct_id in list(self.accounts):
+            task = self._quote_tasks.get(acct_id)
+            if task is None or task.done():
+                self._quote_tasks[acct_id] = asyncio.create_task(self._account_quote_loop(acct_id))
+
+    async def _account_quote_loop(self, acct_id: str) -> None:
+        while True:
+            acct = self.accounts.get(acct_id)
+            if acct is None:
+                return                             # account removed: the task ends
+            symbols = sorted({p.mt_symbol for p in self.pairs.values() if p.account_id == acct_id})
+            if acct.connected and acct.token and symbols:
+                try:
+                    await self._poll_account(acct, symbols)
+                except Exception as exc:          # keep this account's loop alive
+                    self._warn_once(f"qloop-{acct_id}", "", f"quote loop {acct.name}: {type(exc).__name__}")
+            await asyncio.sleep(max(0.25, self.interval_ms / 1000))
 
     async def _poll_account(self, acct: Account, symbols: list[str]) -> None:
         try:
