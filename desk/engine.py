@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import os
 import time
 import uuid
@@ -46,10 +47,17 @@ def login_error_text(exc: Exception) -> str:
         return f"ConnectEx HTTP {status}. The bridge or Lotus server did not respond."
     if kind == "network":
         return "Could not reach the MT API bridge from this PC. Check the internet connection and try again."
-    # The bridge answered with an error. The bridge and the broker both report this way,
-    # and the reply does not say which one refused, so the message says so.
     msg = getattr(exc, "message", None) or str(exc)
     code = getattr(exc, "code", None)
+    if str(code) == "CONNECT_ERROR":
+        # The bridge could not reach the server or got no login reply: a timeout, not a refusal.
+        m = re.search(r"held for (\d+) more seconds", msg)
+        wait = f" Connects are held for {m.group(1)} more seconds. Do not press Connect until then." if m else ""
+        return ("The bridge could not reach the LotusFx server (no connection or no login reply). "
+                "This is a bridge or network timeout, not a broker refusal." + wait)
+    # The bridge answered with an error. The bridge and the broker both report this way,
+    # and the reply does not say which one refused, so the message says so.
+    extra = f" (code {code})" if code not in (None, "") else ""
     extra = f" (code {code})" if code not in (None, "") else ""
     return (f"Login refused by the bridge reply: {msg}{extra}. "
             "The reply does not say whether the broker or the bridge refused it.")
@@ -881,12 +889,22 @@ class Desk:
             self._warn_once(f"q-{acct.id}", "", f"MT quotes failed for {acct.name}: {exc}")
             return
         now = self.now()
+        wanted = set(symbols)
+        got: set[str] = set()
         for q in quotes:
             try:
                 self.mt_quotes[(acct.id, str(q["symbol"]))] = Quote(
                     float(q["bid"]), float(q["ask"]), float(q.get("last") or 0), now)
+                got.add(str(q["symbol"]))
             except (KeyError, TypeError, ValueError):
-                continue
+                # A reply row Desk cannot read. Say so once, so it is not mistaken for no price.
+                self._warn_once(f"qrow-{acct.id}", "",
+                                f"Price row not read for {acct.name}: {str(q)[:160]}")
+        missing = sorted(wanted - got)
+        if missing:
+            self._warn_once(f"qmiss-{acct.id}", "",
+                            f"No price returned for {acct.name}: {', '.join(missing[:5])}"
+                            + (f" +{len(missing) - 5} more" if len(missing) > 5 else ""))
 
     def _evaluate(self, p: Pair, now: float):
         """Apply the rules to one card. Returns an order coroutine, or None."""

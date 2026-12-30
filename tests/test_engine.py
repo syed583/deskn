@@ -795,3 +795,34 @@ def test_symbols_with_a_month_are_never_plain_matches():
     from desk.matching import name_match
     assert name_match("ABB", ["ABBDEC"]) is None
     assert name_match("LEAD", ["LEADDEC26"]) is None
+
+
+def test_connect_error_hold_is_reported_as_timeout_with_wait():
+    from desk.engine import login_error_text
+    from desk.mt_client import MTError
+    text = login_error_text(MTError(
+        "Connects to LotusFx-Live are held for 42 more seconds: its last 3 connects timed out "
+        "with no answer (no TCP connection or no login reply). The reply does not say whether "
+        "the broker or the bridge refused it.", code="CONNECT_ERROR", kind="bridge"))
+    assert "timeout, not a broker refusal" in text
+    assert "held for 42 more seconds" not in text or "42 more seconds" in text
+    assert "does not say whether" not in text
+    assert "Do not press Connect" in text
+
+
+def test_missing_and_unreadable_price_rows_are_logged():
+    import asyncio
+    desk, mt, clock, _ = live_desk()
+
+    class Partial(FakeMT):
+        async def get_quote_many(self, token, symbols, timeout=None):
+            return [{"symbol": "ABB/01", "bid": 7560, "ask": 7567},
+                    {"symbol": "ABCAPITAL/01", "bid": None, "ask": 404}]
+
+    desk.mt = Partial()
+    acct = desk.accounts["a1"]
+    asyncio.run(desk._poll_account(acct, ["ABB/01", "ABCAPITAL/01", "ADANIENSOL/01"]))
+    assert desk.mt_quotes[("a1", "ABB/01")].bid == 7560
+    texts = [e["message"] for e in desk.logs]
+    assert any("Price row not read for Acct 1" in t for t in texts)
+    assert any("No price returned for Acct 1: ABCAPITAL/01, ADANIENSOL/01" in t for t in texts)
