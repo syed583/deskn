@@ -767,3 +767,10 @@ def test_slow_broker_does_not_hold_up_the_loop():
             t.cancel()
         return elapsed
     assert asyncio.run(scenario()) < 1.0
+
+
+def test_underscore_I_suffix_matches_the_plain_name():
+    from desk.matching import match_mt_symbol
+    assert match_mt_symbol("PIDILITIND", ["PIDILITIND _I", "PIDILITIND_II"], "JAN") == "PIDILITIND _I"
+    assert match_mt_symbol("MPHASIS", ["MPHASIS_I"], "JAN") == "MPHASIS_I"
+    assert match_mt_symbol("MPHASIS", ["MPHASIS _II"], "JAN") is None

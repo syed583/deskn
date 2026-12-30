@@ -33,7 +33,7 @@ def name_match(odin_symbol: str, mt_symbols: list[str]) -> str | None:
             continue
         if u == want and exact is None:
             exact = s
-        elif re.fullmatch(re.escape(want) + r"/01", u) and slashed is None:
+        elif re.fullmatch(re.escape(want) + r"(?:/01| ?_I)", u) and slashed is None:
             slashed = s
     return exact or slashed
 
