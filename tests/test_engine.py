@@ -864,3 +864,40 @@ def test_manual_close_of_a_short_is_not_blocked_by_the_lock():
     desk.locks.start("ABB", "a1", 20, clock())
     asyncio.run(desk.close_position("a1", 7002))         # 7002 is a SELL position (short)
     assert desk.mt.closed == [(7002, 1)]
+
+
+def test_card_minutes_used_at_runtime_for_15_and_20():
+    for minutes in (15, 20):
+        desk, mt, clock, pair = live_desk()
+        desk.update_pair(pair.id, minutes=minutes)
+        q = Quote(100.0, 100.1, 100.0, clock.t)
+        asyncio.run(desk._send(pair, desk.accounts["a1"], "BUY", q))      # BUY fill received now
+        assert desk.locks.sell_blocked(pair.odin_symbol, "a1", clock.t + minutes * 60 - 1) > 0
+        assert desk.locks.sell_blocked(pair.odin_symbol, "a1", clock.t + minutes * 60) == 0
+
+
+def test_second_buy_inside_window_keeps_first_expiry():
+    desk, mt, clock, pair = live_desk()
+    desk.update_pair(pair.id, minutes=20)
+    q = Quote(100.0, 100.1, 100.0, clock.t)
+    asyncio.run(desk._send(pair, desk.accounts["a1"], "BUY", q))
+    t_first = clock.t
+    clock.t += 600
+    asyncio.run(desk._send(pair, desk.accounts["a1"], "BUY", Quote(100.0, 100.1, 100.0, clock.t)))
+    assert desk.locks.sell_blocked(pair.odin_symbol, "a1", t_first + 20 * 60 - 1) > 0
+    assert desk.locks.sell_blocked(pair.odin_symbol, "a1", t_first + 20 * 60) == 0
+
+
+def test_lock_is_per_stock_not_shared_across_cards():
+    desk, mt, clock, pair = live_desk()
+    desk.add_pairs(["TCS"], "a1", "TCSDEC", "DEC")
+    other = next(p for p in desk.pairs.values() if p.odin_symbol == "TCS")
+    desk.locks.start(pair.odin_symbol, "a1", 20, clock.t)
+    assert desk.locks.sell_blocked(other.odin_symbol, "a1", clock.t) == 0
+
+
+def test_zero_minutes_means_no_lock():
+    desk, mt, clock, pair = live_desk()
+    desk.update_pair(pair.id, minutes=0)
+    desk.locks.start(pair.odin_symbol, "a1", 0, clock.t)
+    assert desk.locks.sell_blocked(pair.odin_symbol, "a1", clock.t) == 0
