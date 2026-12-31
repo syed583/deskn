@@ -262,18 +262,15 @@ class Desk:
         if not pos:
             raise DeskError("That position is no longer open on this account.")
         if pos["side"] == "BUY":
-            # Closing a long position is a SELL: the same minutes lock applies as for any SELL.
+            # Closing a long position is a SELL: the same hold guard applies.
             for p in self.pairs.values():
                 if p.account_id != account_id or p.mt_symbol.upper() != pos["symbol"].upper():
                     continue
-                left = self.locks.sell_blocked(p.odin_symbol, account_id, self.now())
+                left = self._sell_hold_left(p.odin_symbol, account_id, pos["symbol"], pos["volume"],
+                                            p.id, "manual close")
                 if left > 0:
-                    msg = (f"Close blocked by the minutes lock: {p.odin_symbol} was bought within the "
-                           f"last {p.minutes} min. {int(left // 60) + 1} min left.")
-                    self.add_log("WARN", p.odin_symbol,
-                                 f"CLOSE blocked by minutes lock on {acct.name}: card {p.id}, "
-                                 f"{pos['symbol']}, qty {pos['volume']:g}, ticket {pos['ticket']}")
-                    raise DeskError(msg)
+                    raise DeskError(f"Close blocked by the minutes lock: {p.odin_symbol} was bought "
+                                    f"within the last {p.minutes} min. {int(left // 60) + 1} min left.")
         lots = pos["volume"] if not volume else min(float(volume), pos["volume"])
         if lots <= 0:
             raise DeskError("Volume must be above 0.")
@@ -953,12 +950,10 @@ class Desk:
             p.state, p.sig_on = sell.reason or "watching", False
             return None
         side = decision.side
-        blocked = 0.0 if side == "BUY" else self.locks.sell_blocked(p.odin_symbol, acct.id, now)
+        blocked = 0.0 if side == "BUY" else self._sell_hold_left(
+            p.odin_symbol, acct.id, p.mt_symbol, p.qty, p.id, "signal")
         if blocked > 0:
             p.state = f"SELL signal held: minutes lock, {int(blocked // 60) + 1} min left"
-            self._warn_once(f"lockblk-{p.id}", p.odin_symbol,
-                            f"SELL blocked by minutes lock on {acct.name}: card {p.id}, "
-                            f"{p.mt_symbol}, qty {p.qty:g}, {int(blocked // 60) + 1} min left")
             return None
         wait = self.cooldowns.remaining(acct.id, p.odin_symbol, acct.cooldown_s, now)
         if wait > 0:
@@ -993,9 +988,29 @@ class Desk:
         p.busy = True
         return self._send(p, acct, side, mq)
 
+    def _sell_hold_left(self, odin: str, acct_id: str, mt_symbol: str, qty: float,
+                        card_id: str, source: str) -> float:
+        """THE guard for every SELL (signal, manual close, and the send step).
+        Returns the seconds left on the hold for this stock on this account (0 = allowed).
+        The hold is keyed by stock and account: a SELL from any card on that stock and account
+        is held. A different account is not affected. Blocks are logged with the card, stock,
+        account, quantity and minutes left."""
+        left = self.locks.sell_blocked(odin, acct_id, self.now())
+        if left > 0:
+            acct = self.accounts.get(acct_id)
+            name = acct.name if acct else acct_id
+            self._warn_once(f"hold-{card_id}-{source}", odin,
+                            f"SELL blocked by hold ({source}): card {card_id}, {odin} / {mt_symbol}, "
+                            f"account {name}, qty {qty:g}, {int(left // 60) + 1} min left")
+        return left
+
     async def _send(self, p: Pair, acct: Account, side: str, mq: Quote) -> None:
         price = mq.ask if side == "BUY" else mq.bid
         try:
+            # Last check before anything reaches the broker: no SELL during a hold.
+            if side == "SELL" and self._sell_hold_left(p.odin_symbol, acct.id, p.mt_symbol,
+                                                       p.qty, p.id, "send") > 0:
+                return
             if self.mode == "demo":
                 self._demo_ticket += 1
                 order = {"ticket": self._demo_ticket, "openPrice": price, "state": 4}

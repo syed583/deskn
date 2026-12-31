@@ -850,7 +850,7 @@ def test_manual_close_of_a_long_is_blocked_during_the_lock():
     except Exception as exc:
         assert "minutes lock" in str(exc)
     assert desk.mt.closed == []
-    assert any("CLOSE blocked by minutes lock" in e["message"] for e in desk.logs)
+    assert any("SELL blocked by hold (manual close)" in e["message"] for e in desk.logs)
     clock.t += 21 * 60
     asyncio.run(desk.close_position("a1", 7001))
     assert desk.mt.closed == [(7001, 2)]
@@ -901,3 +901,39 @@ def test_zero_minutes_means_no_lock():
     desk.update_pair(pair.id, minutes=0)
     desk.locks.start(pair.odin_symbol, "a1", 0, clock.t)
     assert desk.locks.sell_blocked(pair.odin_symbol, "a1", clock.t) == 0
+
+
+def test_two_accounts_are_independent():
+    desk, mt, clock, pair = live_desk()
+    desk.accounts["a2"] = Account(id="a2", name="Acct 2", login="222", server="Srv", token="t2", auto=True)
+    desk.locks.start(pair.odin_symbol, "a1", 20, clock.t)
+    assert desk.locks.sell_blocked(pair.odin_symbol, "a1", clock.t) > 0
+    assert desk.locks.sell_blocked(pair.odin_symbol, "a2", clock.t) == 0
+
+
+def test_hold_starts_at_the_fill_reply_not_the_submit_time():
+    desk, mt, clock, pair = live_desk()
+    desk.update_pair(pair.id, minutes=20)
+    t_submit = clock.t
+
+    class SlowFill(FakeMT):
+        async def order_send(self, token, symbol, side, volume, price=0, **kw):
+            clock.t += 30                     # the broker takes 30 s to confirm the fill
+            return {"ticket": 900, "openPrice": price, "state": 4}
+
+    desk.mt = SlowFill()
+    q = Quote(100.0, 100.1, 100.0, clock.t)
+    asyncio.run(desk._send(pair, desk.accounts["a1"], "BUY", q))
+    t_fill = clock.t
+    assert t_fill == t_submit + 30
+    assert desk.locks.sell_blocked(pair.odin_symbol, "a1", t_fill + 20 * 60 - 1) > 0
+    assert desk.locks.sell_blocked(pair.odin_symbol, "a1", t_fill + 20 * 60) == 0
+
+
+def test_send_step_blocks_a_sell_during_the_hold():
+    desk, mt, clock, pair = live_desk()
+    desk.locks.start(pair.odin_symbol, "a1", 20, clock.t)
+    q = Quote(100.0, 100.1, 100.0, clock.t)
+    asyncio.run(desk._send(pair, desk.accounts["a1"], "SELL", q))
+    assert mt.orders == []
+    assert pair.busy is False
