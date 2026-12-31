@@ -72,8 +72,15 @@ class LockBook:
         self._until: dict[tuple[str, str], float] = {}
 
     def start(self, symbol: str, account: str, minutes: float, now: float) -> None:
-        if minutes and minutes > 0:
-            self._until[(symbol, account)] = now + minutes * 60
+        """Start the lock at a confirmed BUY fill. The window is anchored to the FIRST fill
+        of the lock period: a further BUY while the lock runs does NOT extend it. The start
+        time is when Desk receives the fill, not when the order was sent."""
+        if not minutes or minutes <= 0:
+            return
+        current = self._until.get((symbol, account))
+        if current is not None and current > now:
+            return                                  # already locked: keep the original window
+        self._until[(symbol, account)] = now + minutes * 60
 
     def sell_blocked(self, symbol: str, account: str, now: float) -> float:
         """Seconds of lock left (0 = SELL allowed)."""

@@ -826,3 +826,41 @@ def test_missing_and_unreadable_price_rows_are_logged():
     texts = [e["message"] for e in desk.logs]
     assert any("Price row not read for Acct 1" in t for t in texts)
     assert any("No price returned for Acct 1: ABCAPITAL/01, ADANIENSOL/01" in t for t in texts)
+
+
+def test_second_buy_does_not_extend_the_lock():
+    from desk.rules import LockBook
+    book = LockBook()
+    book.start("ABB", "a1", 20, 1000.0)
+    book.start("ABB", "a1", 20, 1000.0 + 600)          # a second BUY fill, 10 min later
+    assert book.sell_blocked("ABB", "a1", 1000.0 + 1199) > 0
+    assert book.sell_blocked("ABB", "a1", 1000.0 + 1200) == 0   # 20 min from the FIRST fill
+
+
+def test_manual_close_of_a_long_is_blocked_during_the_lock():
+    import asyncio
+    from desk.mt_client import MTError as _E
+    desk, mt, clock, _ = live_desk()
+    desk.mt = PositionsMT()
+    desk.add_pairs(["ABB"], "a1", "ABBJAN", "JAN")
+    desk.locks.start("ABB", "a1", 20, clock())
+    try:
+        asyncio.run(desk.close_position("a1", 7001))       # 7001 is a BUY position (long)
+        raise AssertionError("close should be blocked")
+    except Exception as exc:
+        assert "minutes lock" in str(exc)
+    assert desk.mt.closed == []
+    assert any("CLOSE blocked by minutes lock" in e["message"] for e in desk.logs)
+    clock.t += 21 * 60
+    asyncio.run(desk.close_position("a1", 7001))
+    assert desk.mt.closed == [(7001, 2)]
+
+
+def test_manual_close_of_a_short_is_not_blocked_by_the_lock():
+    import asyncio
+    desk, mt, clock, _ = live_desk()
+    desk.mt = PositionsMT()
+    desk.add_pairs(["ABB"], "a1", "ABBJAN", "JAN")
+    desk.locks.start("ABB", "a1", 20, clock())
+    asyncio.run(desk.close_position("a1", 7002))         # 7002 is a SELL position (short)
+    assert desk.mt.closed == [(7002, 1)]

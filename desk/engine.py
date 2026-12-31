@@ -261,6 +261,19 @@ class Desk:
         pos = next((p for p in await self.positions(account_id) if p["ticket"] == int(ticket)), None)
         if not pos:
             raise DeskError("That position is no longer open on this account.")
+        if pos["side"] == "BUY":
+            # Closing a long position is a SELL: the same minutes lock applies as for any SELL.
+            for p in self.pairs.values():
+                if p.account_id != account_id or p.mt_symbol.upper() != pos["symbol"].upper():
+                    continue
+                left = self.locks.sell_blocked(p.odin_symbol, account_id, self.now())
+                if left > 0:
+                    msg = (f"Close blocked by the minutes lock: {p.odin_symbol} was bought within the "
+                           f"last {p.minutes} min. {int(left // 60) + 1} min left.")
+                    self.add_log("WARN", p.odin_symbol,
+                                 f"CLOSE blocked by minutes lock on {acct.name}: card {p.id}, "
+                                 f"{pos['symbol']}, qty {pos['volume']:g}, ticket {pos['ticket']}")
+                    raise DeskError(msg)
         lots = pos["volume"] if not volume else min(float(volume), pos["volume"])
         if lots <= 0:
             raise DeskError("Volume must be above 0.")
@@ -943,6 +956,9 @@ class Desk:
         blocked = 0.0 if side == "BUY" else self.locks.sell_blocked(p.odin_symbol, acct.id, now)
         if blocked > 0:
             p.state = f"SELL signal held: minutes lock, {int(blocked // 60) + 1} min left"
+            self._warn_once(f"lockblk-{p.id}", p.odin_symbol,
+                            f"SELL blocked by minutes lock on {acct.name}: card {p.id}, "
+                            f"{p.mt_symbol}, qty {p.qty:g}, {int(blocked // 60) + 1} min left")
             return None
         wait = self.cooldowns.remaining(acct.id, p.odin_symbol, acct.cooldown_s, now)
         if wait > 0:
